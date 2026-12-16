@@ -9,10 +9,14 @@
 #define REX_NOTIFY_COLOR_R         255
 #define REX_NOTIFY_COLOR_G         15
 #define REX_NOTIFY_COLOR_B         0
-#define REX_NOTIFY_PERIOD_MS       2200UL
-#define REX_NOTIFY_ROW_PHASE_STEP  22
+#define REX_NOTIFY_PERIOD_MS       1900UL
+#define REX_NOTIFY_ROW_DELAY_MS    35UL
+#define REX_NOTIFY_SWELL_RISE_MS   420UL
+#define REX_NOTIFY_SWELL_HOLD_MS   90UL
+#define REX_NOTIFY_BREATH_INHALE   102U
+#define REX_NOTIFY_BREATH_HOLD     136U
+#define REX_NOTIFY_BREATH_EXHALE   246U
 #define REX_NOTIFY_MIN_LEVEL       35
-#define REX_NOTIFY_FADE_IN_MS      250UL
 #define REX_NOTIFY_FADE_OUT_MS     250UL
 #define REX_NOTIFY_DIM_AFTER_MS    (3UL * 60UL * 1000UL)
 #define REX_NOTIFY_DIM_SCALE       90
@@ -107,18 +111,67 @@ static int8_t rex_notify_led_row(uint8_t led) {
     return -1;
 }
 
+// CIE 1931 lightness-to-luminance curve so linear level steps look perceptually even on LEDs.
+static const uint8_t rex_notify_cie1931[256] PROGMEM = {
+      0,   0,   0,   0,   0,   1,   1,   1,   1,   1,   1,   1,   1,   1,   2,   2,
+      2,   2,   2,   2,   2,   2,   2,   3,   3,   3,   3,   3,   3,   3,   3,   4,
+      4,   4,   4,   4,   4,   5,   5,   5,   5,   5,   6,   6,   6,   6,   6,   7,
+      7,   7,   7,   8,   8,   8,   8,   9,   9,   9,  10,  10,  10,  10,  11,  11,
+     11,  12,  12,  12,  13,  13,  13,  14,  14,  15,  15,  15,  16,  16,  17,  17,
+     17,  18,  18,  19,  19,  20,  20,  21,  21,  22,  22,  23,  23,  24,  24,  25,
+     25,  26,  26,  27,  28,  28,  29,  29,  30,  31,  31,  32,  32,  33,  34,  34,
+     35,  36,  37,  37,  38,  39,  39,  40,  41,  42,  43,  43,  44,  45,  46,  47,
+     47,  48,  49,  50,  51,  52,  53,  54,  54,  55,  56,  57,  58,  59,  60,  61,
+     62,  63,  64,  65,  66,  67,  68,  70,  71,  72,  73,  74,  75,  76,  77,  79,
+     80,  81,  82,  83,  85,  86,  87,  88,  90,  91,  92,  94,  95,  96,  98,  99,
+    100, 102, 103, 105, 106, 108, 109, 110, 112, 113, 115, 116, 118, 120, 121, 123,
+    124, 126, 128, 129, 131, 132, 134, 136, 138, 139, 141, 143, 145, 146, 148, 150,
+    152, 154, 155, 157, 159, 161, 163, 165, 167, 169, 171, 173, 175, 177, 179, 181,
+    183, 185, 187, 189, 191, 193, 196, 198, 200, 202, 204, 207, 209, 211, 214, 216,
+    218, 220, 223, 225, 228, 230, 232, 235, 237, 240, 242, 245, 247, 250, 252, 255,
+};
+
+static uint8_t rex_notify_ease_in_out_sine(uint8_t t) {
+    return sin8((uint8_t)(192U + (t >> 1)));
+}
+
+static uint8_t rex_notify_breath_asym(uint8_t phase) {
+    if (phase < REX_NOTIFY_BREATH_INHALE) {
+        return rex_notify_ease_in_out_sine((uint8_t)(((uint16_t)phase * 255U) / REX_NOTIFY_BREATH_INHALE));
+    }
+    if (phase < REX_NOTIFY_BREATH_HOLD) {
+        return 255;
+    }
+    if (phase < REX_NOTIFY_BREATH_EXHALE) {
+        uint8_t u = (uint8_t)(((uint16_t)(phase - REX_NOTIFY_BREATH_HOLD) * 255U) /
+                              (REX_NOTIFY_BREATH_EXHALE - REX_NOTIFY_BREATH_HOLD));
+        return (uint8_t)(255U - rex_notify_ease_in_out_sine(u));
+    }
+    return 0;
+}
+
 static void rex_notify_row_color(uint8_t row, uint8_t *r, uint8_t *g, uint8_t *b) {
     uint32_t elapsed   = timer_elapsed32(rex_notify_start);
-    uint8_t  phase     = (uint8_t)(((elapsed % REX_NOTIFY_PERIOD_MS) * 256UL) / REX_NOTIFY_PERIOD_MS);
-    // Offset by a quarter cycle so the wave starts low; per-row lag creates a gentle downward ripple.
-    uint8_t  row_phase = (uint8_t)(phase - 64 - row * REX_NOTIFY_ROW_PHASE_STEP);
-    uint8_t  wave      = sin8(row_phase);
-    uint8_t  level     = REX_NOTIFY_MIN_LEVEL + scale8(wave, 255 - REX_NOTIFY_MIN_LEVEL);
+    uint32_t row_delay = (uint32_t)row * REX_NOTIFY_ROW_DELAY_MS;
+    uint8_t  level     = 0;
 
-    if (elapsed < REX_NOTIFY_FADE_IN_MS) {
-        uint8_t fade_in = (uint8_t)((elapsed * 255UL) / REX_NOTIFY_FADE_IN_MS);
-        level           = scale8(level, fade_in);
+    if (elapsed > row_delay) {
+        uint32_t t = elapsed - row_delay;
+        if (t < REX_NOTIFY_SWELL_RISE_MS) {
+            uint8_t u = (uint8_t)((t * 255UL) / REX_NOTIFY_SWELL_RISE_MS);
+            level     = rex_notify_ease_in_out_sine(u);
+        } else if (t < REX_NOTIFY_SWELL_RISE_MS + REX_NOTIFY_SWELL_HOLD_MS) {
+            level = 255;
+        } else {
+            // Start the steady cycle at the exhale boundary so the swell hands off seamlessly.
+            uint32_t after = t - (REX_NOTIFY_SWELL_RISE_MS + REX_NOTIFY_SWELL_HOLD_MS);
+            uint8_t  phase = (uint8_t)(REX_NOTIFY_BREATH_HOLD +
+                                       (((after % REX_NOTIFY_PERIOD_MS) * 256UL) / REX_NOTIFY_PERIOD_MS));
+            uint8_t  wave  = rex_notify_breath_asym(phase);
+            level          = REX_NOTIFY_MIN_LEVEL + scale8(wave, 255 - REX_NOTIFY_MIN_LEVEL);
+        }
     }
+
     if (timer_elapsed32(rex_notify_activity_time) >= REX_NOTIFY_DIM_AFTER_MS) {
         level = scale8(level, REX_NOTIFY_DIM_SCALE);
     }
@@ -130,9 +183,10 @@ static void rex_notify_row_color(uint8_t row, uint8_t *r, uint8_t *g, uint8_t *b
         level                 = scale8(level, fade_out);
     }
 
-    *r = scale8(rex_notify_r, level);
-    *g = scale8(rex_notify_g, level);
-    *b = scale8(rex_notify_b, level);
+    uint8_t gamma_level = pgm_read_byte(&rex_notify_cie1931[level]);
+    *r                  = scale8(rex_notify_r, gamma_level);
+    *g                  = scale8(rex_notify_g, gamma_level);
+    *b                  = scale8(rex_notify_b, gamma_level);
 }
 
 bool rex_notify_get_led_color(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
