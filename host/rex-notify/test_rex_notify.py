@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,11 +17,15 @@ from rex_notify import (
     VIA_COMMAND_CUSTOM_SET_VALUE,
     VIA_CUSTOM_CHANNEL,
     VIA_PACKET_SIZE,
+    WINDOWS_HID_SCRIPT,
     build_via_packet,
     find_hidraw_device,
     has_usage_page,
+    is_wsl,
     process_event_stream,
     send_hidraw_packet,
+    send_notification,
+    send_windows_hid_packet,
 )
 
 # Minimal QMK Raw HID report descriptor: Usage Page (0xFF60), Usage (0x61), Collection (Application), End Collection.
@@ -500,6 +505,103 @@ class NotificationTrackerTest(unittest.TestCase):
             process_event_stream(lines, send=lambda state: sent.append(state) or True)
 
         self.assertEqual(sent, [True, False])
+
+
+class WindowsHidBackendTest(unittest.TestCase):
+    def test_is_wsl_detects_microsoft_kernel_and_handles_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wsl_version = root / "wsl_version"
+            wsl_version.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2", encoding="utf-8")
+            linux_version = root / "linux_version"
+            linux_version.write_text("Linux version 6.12.0-generic", encoding="utf-8")
+
+            self.assertTrue(is_wsl(wsl_version))
+            self.assertFalse(is_wsl(linux_version))
+            self.assertFalse(is_wsl(root / "missing"))
+
+    def test_send_notification_routes_to_windows_on_wsl_and_hidraw_on_linux(self) -> None:
+        calls: list[tuple[str, bool]] = []
+
+        ok_wsl = send_notification(
+            True,
+            detect_wsl=lambda: True,
+            send_linux=lambda active: calls.append(("linux", active)) or True,
+            send_windows=lambda active: calls.append(("windows", active)) or True,
+        )
+        ok_linux = send_notification(
+            False,
+            detect_wsl=lambda: False,
+            send_linux=lambda active: calls.append(("linux", active)) or True,
+            send_windows=lambda active: calls.append(("windows", active)) or True,
+        )
+
+        self.assertTrue(ok_wsl)
+        self.assertTrue(ok_linux)
+        self.assertEqual(calls, [("windows", True), ("linux", False)])
+
+    def test_send_windows_hid_packet_invokes_powershell_and_handles_errors(self) -> None:
+        commands: list[list[str]] = []
+
+        def fake_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        self.assertTrue(
+            send_windows_hid_packet(
+                True,
+                find_powershell=lambda: "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+                to_windows_path=lambda _p: r"\\wsl.localhost\Ubuntu\host\rex-notify\send_hid_win.ps1",
+                run_command=fake_run,
+            )
+        )
+        self.assertEqual(
+            commands[0],
+            [
+                "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"\\wsl.localhost\Ubuntu\host\rex-notify\send_hid_win.ps1",
+                "1",
+            ],
+        )
+
+        with self.assertLogs("rex_notify", level="WARNING"):
+            self.assertFalse(send_windows_hid_packet(False, find_powershell=lambda: None))
+
+        def failing_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="Geonix not found")
+
+        with self.assertLogs("rex_notify", level="WARNING"):
+            self.assertFalse(
+                send_windows_hid_packet(
+                    False,
+                    find_powershell=lambda: "powershell.exe",
+                    to_windows_path=lambda _p: r"C:\send_hid_win.ps1",
+                    run_command=failing_run,
+                )
+            )
+
+        def timeout_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(cmd, timeout=10)
+
+        with self.assertLogs("rex_notify", level="WARNING"):
+            self.assertFalse(
+                send_windows_hid_packet(
+                    True,
+                    find_powershell=lambda: "powershell.exe",
+                    to_windows_path=lambda _p: r"C:\send_hid_win.ps1",
+                    run_command=timeout_run,
+                )
+            )
+
+    def test_windows_helper_script_declares_geonix_ids_and_via_command(self) -> None:
+        script = WINDOWS_HID_SCRIPT.read_text(encoding="utf-8")
+        for expected in ("0x36B0", "0x313C", "0xFF60", "0x07", "0x00", "0x01"):
+            self.assertIn(expected, script)
 
 
 if __name__ == "__main__":

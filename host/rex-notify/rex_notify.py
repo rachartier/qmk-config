@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +22,11 @@ RAW_HID_USAGE_PAGE = 0xFF60
 
 SYSFS_HIDRAW_ROOT = Path("/sys/class/hidraw")
 DEV_ROOT = Path("/dev")
+PROC_VERSION_PATH = Path("/proc/version")
+WINDOWS_HID_SCRIPT = Path(__file__).resolve().with_name("send_hid_win.ps1")
+WSL_POWERSHELL_FALLBACK = Path(
+    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+)
 
 WAITING_STATUSES = frozenset({"blocked", "finished", "failed", "done", "error"})
 CLEARING_STATUSES = frozenset({"working", "idle", "clear", "cleared"})
@@ -137,6 +143,109 @@ def send_hidraw_packet(
         return False
 
     return True
+
+
+def is_wsl(proc_version_path: Path = PROC_VERSION_PATH) -> bool:
+    """Returns whether the watcher is running inside Windows Subsystem for Linux."""
+    try:
+        version_text = proc_version_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return "microsoft" in version_text.lower()
+
+
+def _find_powershell() -> str | None:
+    found = shutil.which("powershell.exe")
+    if found is not None:
+        return found
+    if WSL_POWERSHELL_FALLBACK.is_file():
+        return str(WSL_POWERSHELL_FALLBACK)
+    return None
+
+
+def _to_windows_path(path: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["wslpath", "-w", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("Failed to convert %s with wslpath: %s", path, exc)
+        return None
+
+    win_path = result.stdout.strip()
+    if result.returncode != 0 or not win_path:
+        LOGGER.warning("wslpath -w %s exited with %d", path, result.returncode)
+        return None
+    return win_path
+
+
+def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+
+def send_windows_hid_packet(
+    active: bool,
+    *,
+    script_path: Path = WINDOWS_HID_SCRIPT,
+    find_powershell: Callable[[], str | None] = _find_powershell,
+    to_windows_path: Callable[[Path], str | None] = _to_windows_path,
+    run_command: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_windows_command,
+) -> bool:
+    """Sends the VIA notification state packet through Windows HID via powershell.exe."""
+    powershell = find_powershell()
+    if powershell is None:
+        LOGGER.warning("powershell.exe not found; cannot reach Windows HID from WSL2")
+        return False
+
+    win_script = to_windows_path(script_path)
+    if win_script is None:
+        return False
+
+    cmd = [
+        powershell,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        win_script,
+        "1" if active else "0",
+    ]
+    try:
+        result = run_command(cmd)
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("Failed to run Windows HID helper: %s", exc)
+        return False
+
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        LOGGER.warning("Windows HID helper failed: %s", detail)
+        return False
+
+    return True
+
+
+def send_notification(
+    active: bool,
+    *,
+    detect_wsl: Callable[[], bool] = is_wsl,
+    send_linux: Callable[[bool], bool] = send_hidraw_packet,
+    send_windows: Callable[[bool], bool] = send_windows_hid_packet,
+) -> bool:
+    """Sends the ESC pulse state using the Windows HID helper on WSL2 or /dev/hidraw on Linux."""
+    if detect_wsl():
+        return send_windows(active)
+    return send_linux(active)
 
 
 def _non_empty_str(value: object) -> str | None:
@@ -446,7 +555,7 @@ def inspect_rex_session(session_id: str) -> dict[str, object] | None:
 def process_event_stream(
     lines: Iterable[str],
     *,
-    send: Callable[[bool], bool] = send_hidraw_packet,
+    send: Callable[[bool], bool] = send_notification,
     inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
 ) -> int:
     """Consumes newline-delimited Rex JSON events until EOF and clears on disconnect."""
@@ -484,7 +593,7 @@ def process_event_stream(
 
 def run_rex_events(
     *,
-    send: Callable[[bool], bool] = send_hidraw_packet,
+    send: Callable[[bool], bool] = send_notification,
     inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
 ) -> int:
     """Streams `rex events --all --json` and updates the Geonix ESC indicator."""

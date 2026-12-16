@@ -17,10 +17,13 @@ or more Rex panes need attention.
 - **Local dismiss:** tapping `ESC` on the Geonix clears the active pulse
   immediately in firmware.
 - **VIA packet:** 32-byte custom value write (`0x07, 0x00, 0x01, 0|1, ...`)
-  sent to the first `/dev/hidraw*` node whose HID report descriptor advertises
-  usage page `0xFF60`.
+  sent over `/dev/hidraw*` (native Linux) or `send_hid_win.ps1` via
+  `powershell.exe` (auto-selected on WSL2) to the Geonix Raw HID interface
+  advertising usage page `0xFF60`.
 
-## 1. Non-root `/dev/hidraw*` access (`udev`)
+## 1. Permissions
+
+### Native Linux (`udev`)
 
 Install the udev rule for the Geonix Rev25 (USB VID `0x36B0`, PID `0x313C`) and
 reload `udev`:
@@ -31,6 +34,22 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
 Unplug and replug the keyboard if permissions do not update immediately.
+
+### WSL2 (Windows host)
+
+No `udev` rule or `usbipd` passthrough is needed—`rex_notify.py` auto-detects
+WSL2 and writes through `host/rex-notify/send_hid_win.ps1` using
+`powershell.exe`, keeping the keyboard attached to Windows.
+
+Test the LED directly from WSL2:
+
+```bash
+# Turn ESC pulse ON
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 1
+
+# Turn ESC pulse OFF
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 0
+```
 
 ## 2. Run the watcher
 
