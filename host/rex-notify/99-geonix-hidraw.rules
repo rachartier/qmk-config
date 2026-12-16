@@ -1,0 +1,6 @@
+# Grant the active desktop session non-root access to the Geonix Rev25 Raw HID
+# interface (/dev/hidraw*, USB VID 0x36B0 / PID 0x313C). Copy to
+# /etc/udev/rules.d/ and reload:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="313c", MODE="0660", TAG+="uaccess"

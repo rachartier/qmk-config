@@ -1,0 +1,12 @@
+[Unit]
+Description=Pulse Geonix Rev25 ESC key when a Rex pane needs attention
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/keyboard/qmk_keymap/host/rex-notify/rex_notify.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -14,6 +14,10 @@ RGB_MATRIX_EFFECT(PRESS_GLOW)
 // body and a switch body, where a #include would not compile.
 #include "matrix.h"
 
+#ifdef KEYBOARD_chosfox_geonix_rev25_geonix40
+extern bool rex_notify_get_led_color(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b);
+#endif
+
 static uint16_t press_glow_start[RGB_MATRIX_LED_COUNT];
 static bool     press_glow_lit[RGB_MATRIX_LED_COUNT];
 
@@ -38,6 +42,14 @@ bool PRESS_GLOW(effect_params_t* params) {
 
     for (uint8_t i = led_min; i < led_max; i++) {
         RGB_MATRIX_TEST_LED_FLAGS();
+
+#ifdef KEYBOARD_chosfox_geonix_rev25_geonix40
+        uint8_t nr, ng, nb;
+        if (rex_notify_get_led_color(i, &nr, &ng, &nb)) {
+            rgb_matrix_set_color(i, nr, ng, nb);
+            continue;
+        }
+#endif
 
         uint16_t elapsed = timer_elapsed(press_glow_start[i]);
         if (!press_glow_lit[i] || elapsed >= FADE_DURATION_MS) {
