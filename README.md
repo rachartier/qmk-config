@@ -4,16 +4,16 @@ QMK userspace for the Chosfox Geonix Rev25 (`chosfox/geonix_rev25/geonix40`) and
 
 ## How it works
 
-When an AI CLI or long-running command in Rex needs attention, the host watcher sends a VIA Raw HID packet to the Geonix Rev25 and runs a gentle vertical wave down the rightmost column (`col 11`) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or `ESC` is tapped.
+When an AI CLI or long-running command in Rex needs attention, the host watcher sends a 4-slot VIA Raw HID packet (`0x02`) to the Geonix Rev25 and runs a synchronized vertical breathing wave down the rightmost column (`col 11`, one slot per waiting pane) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or dismissed with `Layer 3 + ESC` (`Layer 3 + col 11` jumps to a specific slot; `Layer 3 + Space` jumps to the highest-priority waiting pane).
 
 ```mermaid
 flowchart LR
     A[CLI emits status or notification] --> B[Rex streams server event]
-    B --> C[rex_notify.py tracks waiting panes]
-    C -- first pane waits --> D[Send VIA HID ON packet]
-    D --> E[Geonix pulses col 11 in orange]
-    C -- last pane clears --> F[Send VIA HID OFF packet]
-    F --> G[Geonix stops pulse]
+    B --> C[rex_notify.py tracks up to 4 slots]
+    C -- slots change --> D[Send VIA HID 0x02 4-slot RGB packet]
+    D --> E[Geonix animates lit col 11 slots]
+    E -- Layer 3 + col 11 / Space / ESC --> F[F19-F24 jump or clear via bridge]
+    F --> C
 ```
 
 ## Requirements
@@ -49,19 +49,19 @@ Enter bootloader mode on the Geonix Rev25 by holding `F` (`LT(4, KC_F)`) and pre
 
 ### WSL2 (Windows host)
 
-`rex_notify.py` auto-detects WSL2 and sends HID reports through `host/rex-notify/send_hid_win.ps1` using `powershell.exe`. No `udev` rule or `usbipd` passthrough is needed.
+`rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/watch_focus_win.ps1` (with `host/rex-notify/send_hid_win.ps1` as one-shot fallback) using `powershell.exe`. No `udev` rule or `usbipd` passthrough is needed.
 
-Test the column pulse directly:
+Test the column slots directly:
 
 ```bash
-# Pulse ON with default deep orange (255, 15, 0)
+# Light all 4 slots with default deep orange (255, 15, 0)
 /mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 1
 
-# Pulse OFF (or tap ESC on the keyboard)
+# Turn all 4 slots OFF (or press Layer 3 + ESC on the keyboard)
 /mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 0
 
-# Live-test another RGB color without reflashing
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 1 -Red 255 -Green 30 -Blue 0
+# Set each of the 4 slots independently (row 0..3 as r,g,b)
+/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" -Slots "255,15,0;0,255,0;255,5,5;0,0,0"
 ```
 
 Run the Rex watcher:
@@ -123,20 +123,21 @@ Defaults in `rex_notify.c` and `rgb_matrix_user.inc`:
 
 ```c
 // rex_notify.c
-#define REX_NOTIFY_VIA_CHANNEL  id_custom_channel // VIA custom channel (0x00)
-#define REX_NOTIFY_VIA_VALUE_ID 0x01              // Custom value ID
-#define REX_NOTIFY_LED_COL      11                // Matrix column (rightmost column)
-#define REX_NOTIFY_COLOR_R      255               // Default red channel
-#define REX_NOTIFY_COLOR_G      15                // Default green channel
-#define REX_NOTIFY_COLOR_B      0                 // Default blue channel
-#define REX_NOTIFY_PERIOD_MS       2200UL             // Vertical wave cycle duration in ms
-#define REX_NOTIFY_ROW_PHASE_STEP  22                 // Per-row phase lag (top-to-bottom ripple)
-#define REX_NOTIFY_MIN_LEVEL       35                 // Minimum wave brightness floor
-#define REX_NOTIFY_FADE_IN_MS      250UL              // Fade-in duration in ms
-#define REX_NOTIFY_FADE_OUT_MS     250UL              // Fade-out duration in ms
-#define REX_NOTIFY_DIM_AFTER_MS    (3UL * 60UL * 1000UL)  // Dim after 3 minutes
-#define REX_NOTIFY_DIM_SCALE       90                     // Dimmed brightness scale (~35%)
-#define REX_NOTIFY_TIMEOUT_MS      (15UL * 60UL * 1000UL) // Auto fade-out after 15 minutes
+#define REX_NOTIFY_VIA_CHANNEL        id_custom_channel // VIA custom channel (0x00)
+#define REX_NOTIFY_VIA_SLOTS_VALUE_ID 0x02              // 4-slot RGB custom value ID
+#define REX_NOTIFY_LED_COL            11                // Matrix column (rightmost column)
+#define REX_NOTIFY_SLOTS              4                 // Rows 0..3
+#define REX_NOTIFY_JUMP_LAYER         3                 // Layer held for jump/dismiss
+#define REX_NOTIFY_PERIOD_MS          1900UL            // Breathing cycle duration in ms
+#define REX_NOTIFY_ROW_DELAY_MS       35UL              // Per-row ripple delay in ms
+#define REX_NOTIFY_SWELL_RISE_MS      420UL             // Entrance swell rise in ms
+#define REX_NOTIFY_SWELL_HOLD_MS      90UL              // Entrance swell peak hold in ms
+#define REX_NOTIFY_SYNC_BLEND_MS      240UL             // Blend into shared wave in ms
+#define REX_NOTIFY_MIN_LEVEL          35                // Minimum wave brightness floor
+#define REX_NOTIFY_FADE_OUT_MS        250UL             // Fade-out duration in ms
+#define REX_NOTIFY_DIM_AFTER_MS       (3UL * 60UL * 1000UL)  // Dim after 3 minutes
+#define REX_NOTIFY_DIM_SCALE          90                     // Dimmed brightness scale (~35%)
+#define REX_NOTIFY_TIMEOUT_MS         (15UL * 60UL * 1000UL) // Auto fade-out after 15 minutes
 
 // rgb_matrix_user.inc (PRESS_GLOW)
 #define FADE_DURATION_MS 200 // Key-release fade duration in ms
