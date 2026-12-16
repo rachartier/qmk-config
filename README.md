@@ -79,25 +79,29 @@ sudo cp host/rex-notify/99-geonix-hidraw.rules /etc/udev/rules.d/99-geonix-hidra
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Run manually or as a `systemd` user service:
+Run manually:
 
 ```bash
 python3 host/rex-notify/rex_notify.py
 ```
 
-<details>
-<summary>systemd user service setup</summary>
+### Run automatically (`systemd` user service)
 
-Update `ExecStart` in `host/rex-notify/rex-notify.service` if the checkout is not at `~/keyboard/qmk_keymap`, then enable it:
+Works on both WSL2 (with `systemd` enabled) and native Linux. Update `ExecStart` in `host/rex-notify/rex-notify.service` if the checkout is not at `~/keyboard/qmk_keymap`, then enable it:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp host/rex-notify/rex-notify.service ~/.config/systemd/user/rex-notify.service
+cp ~/keyboard/qmk_keymap/host/rex-notify/rex-notify.service ~/.config/systemd/user/rex-notify.service
 systemctl --user daemon-reload
 systemctl --user enable --now rex-notify.service
 ```
 
-</details>
+Check service status and logs:
+
+```bash
+systemctl --user status rex-notify.service
+journalctl --user -u rex-notify.service -f
+```
 
 ### CLIs without native OSC 7501 status
 
