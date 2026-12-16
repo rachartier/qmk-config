@@ -1,13 +1,13 @@
 # Rex Notification Driver
 
-Zero-dependency Python 3 watcher that listens to `rex events --all --json` and pulses the Geonix Rev25 Backspace key (`row 0, col 11`) in deep orange over VIA Raw HID whenever one or more Rex panes need attention.
+Zero-dependency Python 3 watcher that listens to `rex events --all --json` and pulses the Geonix Rev25 rightmost column (`col 11`) in deep orange over VIA Raw HID whenever one or more Rex panes need attention.
 
 ## How it works
 
-- **Triggers `ON`:** `terminal.program_status_changed` with status `blocked`, `finished`, `failed` (or OSC 7501 `done` / `error`), and `terminal.desktop_notification`.
+- **Triggers `ON` (by priority):** `failed` / `error` in red `(255, 5, 5)`, `blocked` / `terminal.desktop_notification` in deep orange `(255, 15, 0)`, and `finished` / `done` in green `(0, 255, 0)`.
 - **Clears a pane:** the pane returns to `working` / `idle`, clears status (`program_status_removed`), closes (`block_closed`), or becomes the focused block (`session_view_changed`).
 - **Stays `ON`** while at least one pane is waiting; transitions `ON -> OFF` when the last waiting pane clears or if `rex events` disconnects.
-- **Local dismiss:** tapping Backspace (`row 0, col 11`) or `ESC` on the Geonix clears the active pulse immediately in firmware.
+- **Local dismiss:** tapping `ESC` on the Geonix fades out the active notification immediately in firmware.
 - **VIA packet:** 32-byte custom value write (`0x07, 0x00, 0x01, 0|1, R, G, B, ...`) sent over `/dev/hidraw*` (native Linux) or `send_hid_win.ps1` via `powershell.exe` (auto-selected on WSL2) to the Geonix Raw HID interface advertising usage page `0xFF60`. Non-zero `R, G, B` bytes override the default color (`255, 15, 0`) in RAM without reflashing.
 
 ## Permissions

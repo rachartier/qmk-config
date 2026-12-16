@@ -28,6 +28,30 @@ WSL_POWERSHELL_FALLBACK = Path(
     "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 )
 
+type RgbColor = tuple[int, int, int]
+
+COLOR_FINISHED: RgbColor = (0, 255, 0)
+COLOR_BLOCKED: RgbColor = (255, 15, 0)
+COLOR_FAILED: RgbColor = (255, 5, 5)
+
+STATUS_PRIORITY: dict[str, int] = {
+    "finished": 1,
+    "done": 1,
+    "blocked": 2,
+    "notification": 2,
+    "failed": 3,
+    "error": 3,
+}
+
+STATUS_COLORS: dict[str, RgbColor] = {
+    "finished": COLOR_FINISHED,
+    "done": COLOR_FINISHED,
+    "blocked": COLOR_BLOCKED,
+    "notification": COLOR_BLOCKED,
+    "failed": COLOR_FAILED,
+    "error": COLOR_FAILED,
+}
+
 WAITING_STATUSES = frozenset({"blocked", "finished", "failed", "done", "error"})
 CLEARING_STATUSES = frozenset({"working", "idle", "clear", "cleared"})
 BLOCK_CLOSE_EVENTS = frozenset(
@@ -50,13 +74,25 @@ SESSION_CLOSE_EVENTS = frozenset(
 LOGGER = logging.getLogger("rex_notify")
 
 
-def build_via_packet(active: bool) -> bytes:
-    """Builds a 32-byte VIA custom-value payload for the ESC pulse state."""
+def _validate_color(color: RgbColor) -> RgbColor:
+    red, green, blue = color
+    if not (0 <= red <= 255 and 0 <= green <= 255 and 0 <= blue <= 255):
+        raise ValueError(f"RGB channels must be in 0..255, got {color}")
+    return red, green, blue
+
+
+def build_via_packet(active: bool, color: RgbColor | None = None) -> bytes:
+    """Builds a 32-byte VIA custom-value payload for the column notification state."""
     payload = bytearray(VIA_PACKET_SIZE)
     payload[0] = VIA_COMMAND_CUSTOM_SET_VALUE
     payload[1] = VIA_CUSTOM_CHANNEL
     payload[2] = REX_NOTIFY_VALUE_ID
     payload[3] = 1 if active else 0
+    if active and color is not None:
+        red, green, blue = _validate_color(color)
+        payload[4] = red
+        payload[5] = green
+        payload[6] = blue
     return bytes(payload)
 
 
@@ -117,6 +153,7 @@ def find_hidraw_device(
 
 def send_hidraw_packet(
     active: bool,
+    color: RgbColor | None = None,
     *,
     find_device: Callable[[], Path | None] = find_hidraw_device,
 ) -> bool:
@@ -127,7 +164,7 @@ def send_hidraw_packet(
         return False
 
     # Linux hidraw requires a leading Report ID byte (0x00 for unnumbered reports).
-    frame = bytes([HIDRAW_REPORT_ID]) + build_via_packet(active)
+    frame = bytes([HIDRAW_REPORT_ID]) + build_via_packet(active, color)
     try:
         fd = os.open(device_path, os.O_WRONLY | os.O_NONBLOCK)
         try:
@@ -197,6 +234,7 @@ def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 def send_windows_hid_packet(
     active: bool,
+    color: RgbColor | None = None,
     *,
     script_path: Path = WINDOWS_HID_SCRIPT,
     find_powershell: Callable[[], str | None] = _find_powershell,
@@ -223,6 +261,9 @@ def send_windows_hid_packet(
         win_script,
         "1" if active else "0",
     ]
+    if active and color is not None:
+        red, green, blue = _validate_color(color)
+        cmd.extend(["-Red", str(red), "-Green", str(green), "-Blue", str(blue)])
     try:
         result = run_command(cmd)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -239,15 +280,16 @@ def send_windows_hid_packet(
 
 def send_notification(
     active: bool,
+    color: RgbColor | None = None,
     *,
     detect_wsl: Callable[[], bool] = is_wsl,
-    send_linux: Callable[[bool], bool] = send_hidraw_packet,
-    send_windows: Callable[[bool], bool] = send_windows_hid_packet,
+    send_linux: Callable[[bool, RgbColor | None], bool] = send_hidraw_packet,
+    send_windows: Callable[[bool, RgbColor | None], bool] = send_windows_hid_packet,
 ) -> bool:
-    """Sends the ESC pulse state using the Windows HID helper on WSL2 or /dev/hidraw on Linux."""
+    """Sends the column pulse state using the Windows HID helper on WSL2 or /dev/hidraw on Linux."""
     if detect_wsl():
-        return send_windows(active)
-    return send_linux(active)
+        return send_windows(active, color)
+    return send_linux(active, color)
 
 
 def _non_empty_str(value: object) -> str | None:
@@ -404,38 +446,57 @@ def _extract_focus_and_blocks(view: dict[str, object]) -> tuple[set[str], set[st
 
 
 class NotificationTracker:
-    """Tracks Rex blocks waiting for user attention and reports ON/OFF transitions."""
+    """Tracks Rex blocks waiting for user attention and reports state/color transitions."""
 
     def __init__(self) -> None:
-        self._waiting_blocks: set[str] = set()
+        self._waiting_blocks: dict[str, str] = {}
         self._block_sessions: dict[str, str] = {}
-        self._active = False
+        self._active_color: RgbColor | None = None
 
     @property
     def active(self) -> bool:
         """Whether at least one Rex block is currently waiting."""
-        return self._active
+        return self._active_color is not None
+
+    @property
+    def color(self) -> RgbColor | None:
+        """RGB color for the highest-priority waiting block, or None when inactive."""
+        return self._active_color
 
     @property
     def waiting_blocks(self) -> frozenset[str]:
         """Current set of block IDs waiting for attention."""
         return frozenset(self._waiting_blocks)
 
-    def _transition(self) -> bool | None:
-        should_be_active = bool(self._waiting_blocks)
-        if should_be_active == self._active:
+    def _highest_priority_color(self) -> RgbColor | None:
+        if not self._waiting_blocks:
             return None
-        self._active = should_be_active
-        return self._active
+        top_status = max(
+            self._waiting_blocks.values(),
+            key=lambda status: STATUS_PRIORITY.get(status, 0),
+        )
+        return STATUS_COLORS.get(top_status, COLOR_BLOCKED)
 
-    def _mark_waiting(self, block_id: str, session_id: str | None) -> bool | None:
-        self._waiting_blocks.add(block_id)
+    def _transition(self) -> bool | None:
+        next_color = self._highest_priority_color()
+        if next_color == self._active_color:
+            return None
+        self._active_color = next_color
+        return self._active_color is not None
+
+    def _mark_waiting(
+        self,
+        block_id: str,
+        session_id: str | None,
+        status: str,
+    ) -> bool | None:
+        self._waiting_blocks[block_id] = status
         if session_id is not None:
             self._block_sessions[block_id] = session_id
         return self._transition()
 
     def _clear_block(self, block_id: str) -> bool | None:
-        self._waiting_blocks.discard(block_id)
+        self._waiting_blocks.pop(block_id, None)
         self._block_sessions.pop(block_id, None)
         return self._transition()
 
@@ -447,7 +508,7 @@ class NotificationTracker:
         """Clears focused or closed blocks reported in a session view snapshot."""
         focused, live_blocks = _extract_focus_and_blocks(view)
         for block_id in focused:
-            self._waiting_blocks.discard(block_id)
+            self._waiting_blocks.pop(block_id, None)
             self._block_sessions.pop(block_id, None)
 
         if live_blocks is not None and session_id is not None:
@@ -458,7 +519,7 @@ class NotificationTracker:
                 and block_id not in live_blocks
             ]
             for block_id in stale:
-                self._waiting_blocks.discard(block_id)
+                self._waiting_blocks.pop(block_id, None)
                 self._block_sessions.pop(block_id, None)
 
         return self._transition()
@@ -468,9 +529,10 @@ class NotificationTracker:
 
         Returns:
             A tuple of (transition, session_to_inspect). transition is True on
-            OFF->ON, False on ON->OFF, or None when unchanged. session_to_inspect
-            is a session ID when session_view_changed lacked inline focus fields
-            while notifications are active.
+            OFF->ON or active color change, False on ON->OFF, or None when
+            unchanged. session_to_inspect is a session ID when
+            session_view_changed lacked inline focus fields while notifications
+            are active.
         """
         event_type, payload, block_id, session_id = _unwrap_event(event)
 
@@ -480,7 +542,7 @@ class NotificationTracker:
             status = _extract_program_status(payload)
             reason = _non_empty_str(payload.get("reason"))
             if status in WAITING_STATUSES:
-                return self._mark_waiting(block_id, session_id), None
+                return self._mark_waiting(block_id, session_id, status), None
             if status in CLEARING_STATUSES or (
                 status is None and (reason in CLEARING_STATUSES or payload.get("record") is None)
             ):
@@ -495,7 +557,7 @@ class NotificationTracker:
         if event_type in ("terminal.desktop_notification", "desktop_notification"):
             if block_id is None:
                 return None, None
-            return self._mark_waiting(block_id, session_id), None
+            return self._mark_waiting(block_id, session_id, "notification"), None
 
         if event_type in BLOCK_CLOSE_EVENTS:
             if block_id is None:
@@ -511,7 +573,7 @@ class NotificationTracker:
                 if self._block_sessions.get(waiting_id) == session_id
             ]
             for waiting_id in to_clear:
-                self._waiting_blocks.discard(waiting_id)
+                self._waiting_blocks.pop(waiting_id, None)
                 self._block_sessions.pop(waiting_id, None)
             return self._transition(), None
 
@@ -520,7 +582,7 @@ class NotificationTracker:
             focused, live_blocks = _extract_focus_and_blocks(view)
             if focused or live_blocks is not None:
                 return self.apply_session_view(session_id, view), None
-            if self._active and session_id is not None:
+            if self.active and session_id is not None:
                 return None, session_id
             return None, None
 
@@ -557,7 +619,7 @@ def inspect_rex_session(session_id: str) -> dict[str, object] | None:
 def process_event_stream(
     lines: Iterable[str],
     *,
-    send: Callable[[bool], bool] = send_notification,
+    send: Callable[[bool, RgbColor | None], bool] = send_notification,
     inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
 ) -> int:
     """Consumes newline-delimited Rex JSON events until EOF and clears on disconnect."""
@@ -585,17 +647,17 @@ def process_event_stream(
                 transition = tracker.apply_session_view(session_to_inspect, view)
 
         if transition is not None:
-            send(transition)
+            send(transition, tracker.color)
 
     if tracker.active:
-        send(False)
+        send(False, None)
 
     return 1
 
 
 def run_rex_events(
     *,
-    send: Callable[[bool], bool] = send_notification,
+    send: Callable[[bool, RgbColor | None], bool] = send_notification,
     inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
 ) -> int:
     """Streams `rex events --all --json` and updates the Geonix ESC indicator."""
