@@ -223,7 +223,12 @@ class NotificationTrackerTest(unittest.TestCase):
                     {
                         "window_id": "w1",
                         "focused_block_id": "b1",
-                        "blocks": [{"block_id": "b1"}],
+                        "layers": [
+                            {
+                                "layer_id": "l1",
+                                "blocks": [{"block_id": "b1"}],
+                            }
+                        ],
                     }
                 ],
             }
@@ -289,6 +294,184 @@ class NotificationTrackerTest(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
         self.assertEqual(attempts, [True, False])
+
+    def test_unwraps_rex_session_event_and_block_event_envelopes(self) -> None:
+        sent: list[bool] = []
+        lines = _jsonl(
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "block_event",
+                        "payload": {
+                            "block_id": "b1",
+                            "creator_name": "com.superlogical.terminal",
+                            "name": "program_status_changed",
+                            "payload": {"id": "claude", "record": {"state": "blocked"}},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "block_event",
+                "payload": {
+                    "block_id": "b2",
+                    "session_id": "s1",
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "desktop_notification",
+                    "payload": {"title": "Agent", "body": "Ready"},
+                },
+            },
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "block_closed",
+                        "block_id": "b1",
+                        "payload": {"reason": "exit"},
+                    },
+                },
+            },
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "session_view_changed",
+                        "payload": {"focused_block_id": "b2"},
+                    },
+                },
+            },
+        )
+
+        exit_code = process_event_stream(lines, send=lambda state: sent.append(state) or True)
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(sent, [True, False])
+
+    def test_program_status_removed_clears_waiting_block(self) -> None:
+        sent: list[bool] = []
+        lines = _jsonl(
+            {
+                "type": "block_event",
+                "payload": {
+                    "block_id": "b1",
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "program_status_changed",
+                    "payload": {"id": "claude", "record": {"state": "blocked"}},
+                },
+            },
+            {
+                "type": "block_event",
+                "payload": {
+                    "block_id": "b1",
+                    "creator_name": "com.superlogical.terminal",
+                    "name": "program_status_removed",
+                    "payload": {"id": "claude", "reason": "clear"},
+                },
+            },
+            {
+                "type": "terminal.program_status_changed",
+                "block_id": "b2",
+                "payload": {"record": {"state": "finished"}},
+            },
+            {
+                "type": "terminal.program_status_removed",
+                "block_id": "b2",
+                "payload": {"id": "codex"},
+            },
+        )
+
+        process_event_stream(lines, send=lambda state: sent.append(state) or True)
+
+        self.assertEqual(sent, [True, False, True, False])
+
+    def test_session_inspect_prunes_closed_blocks_from_window_layers(self) -> None:
+        sent: list[bool] = []
+
+        def fake_inspect(_session_id: str) -> dict[str, object]:
+            return {
+                "active_window_id": "w1",
+                "windows": [
+                    {
+                        "window_id": "w1",
+                        "focused_block_id": "b_other",
+                        "layers": [
+                            {
+                                "layer_id": "l1",
+                                "blocks": [{"block_id": "b_other"}],
+                            }
+                        ],
+                    }
+                ],
+            }
+
+        lines = _jsonl(
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "block_event",
+                        "payload": {
+                            "block_id": "b_closed",
+                            "creator_name": "com.superlogical.terminal",
+                            "name": "program_status_changed",
+                            "payload": {"id": "claude", "record": {"state": "blocked"}},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "session_view_changed",
+                        "payload": {"revision": 2},
+                    },
+                },
+            },
+            # Re-triggering another block proves b_closed cleared on session_view_changed, not EOF.
+            {
+                "type": "session_event",
+                "payload": {
+                    "session_id": "s1",
+                    "event": {
+                        "type": "block_event",
+                        "payload": {
+                            "block_id": "b_other",
+                            "creator_name": "com.superlogical.terminal",
+                            "name": "program_status_changed",
+                            "payload": {"id": "claude", "record": {"state": "blocked"}},
+                        },
+                    },
+                },
+            },
+        )
+
+        process_event_stream(
+            lines,
+            send=lambda state: sent.append(state) or True,
+            inspect_session=fake_inspect,
+        )
+
+        self.assertEqual(sent, [True, False, True, False])
+
+    def test_program_status_record_id_is_not_used_as_block_id(self) -> None:
+        tracker = NotificationTracker()
+        transition, _ = tracker.handle_event(
+            {
+                "type": "terminal.program_status_changed",
+                "payload": {"id": "claude", "record": {"state": "blocked"}},
+            }
+        )
+
+        self.assertIsNone(transition)
+        self.assertFalse(tracker.active)
+        self.assertEqual(tracker.waiting_blocks, frozenset())
 
     def test_malformed_json_and_blank_lines_are_ignored(self) -> None:
         sent: list[bool] = []

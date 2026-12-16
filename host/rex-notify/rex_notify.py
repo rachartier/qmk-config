@@ -164,7 +164,7 @@ def _extract_payload(event: dict[str, object]) -> dict[str, object]:
 
 
 def _extract_block_id(event: dict[str, object], payload: dict[str, object]) -> str | None:
-    for candidate in (event.get("block_id"), payload.get("block_id"), payload.get("id")):
+    for candidate in (event.get("block_id"), payload.get("block_id")):
         block_id = _non_empty_str(candidate)
         if block_id is not None:
             return block_id
@@ -177,6 +177,46 @@ def _extract_session_id(event: dict[str, object], payload: dict[str, object]) ->
         if session_id is not None:
             return session_id
     return None
+
+
+def _unwrap_event(
+    event: dict[str, object],
+) -> tuple[str, dict[str, object], str | None, str | None]:
+    """Unwraps Rex session_event and block_event envelopes into a flat event tuple."""
+    current = event
+    session_id: str | None = None
+    block_id: str | None = None
+
+    while True:
+        event_type = _normalize_event_type(current)
+        payload = _extract_payload(current)
+        session_id = _extract_session_id(current, payload) or session_id
+        block_id = _extract_block_id(current, payload) or block_id
+
+        if event_type == "session_event":
+            inner = _as_dict(payload.get("event"))
+            if inner is None:
+                return "", {}, block_id, session_id
+            current = inner
+            continue
+
+        if event_type == "block_event":
+            creator = _non_empty_str(payload.get("creator_name"))
+            name = _non_empty_str(payload.get("name"))
+            inner_payload = _as_dict(payload.get("payload")) or {}
+            if name is None:
+                return "", inner_payload, block_id, session_id
+            if creator is not None:
+                short_creator = creator.removeprefix("com.superlogical.")
+                if name.startswith(f"{short_creator}."):
+                    full_type = name
+                else:
+                    full_type = f"{short_creator}.{name}"
+            else:
+                full_type = name.removeprefix("com.superlogical.")
+            return full_type, inner_payload, block_id, session_id
+
+        return event_type, payload, block_id, session_id
 
 
 def _extract_program_status(payload: dict[str, object]) -> str | None:
@@ -192,6 +232,19 @@ def _extract_program_status(payload: dict[str, object]) -> str | None:
         if status is not None:
             return status.lower()
     return None
+
+
+def _collect_block_ids(blocks: object, target: set[str]) -> bool:
+    if not isinstance(blocks, list):
+        return False
+    for block in blocks:
+        if isinstance(block, str) and block:
+            target.add(block)
+        elif isinstance(block, dict):
+            block_id = _non_empty_str(block.get("block_id")) or _non_empty_str(block.get("id"))
+            if block_id is not None:
+                target.add(block_id)
+    return True
 
 
 def _extract_focus_and_blocks(view: dict[str, object]) -> tuple[set[str], set[str] | None]:
@@ -224,18 +277,17 @@ def _extract_focus_and_blocks(view: dict[str, object]) -> tuple[set[str], set[st
         ):
             focused.add(window_focused)
 
-        blocks = window_dict.get("blocks")
-        if isinstance(blocks, list):
+        layers = window_dict.get("layers")
+        if isinstance(layers, list):
+            for layer in layers:
+                layer_dict = _as_dict(layer)
+                if layer_dict is not None and _collect_block_ids(
+                    layer_dict.get("blocks"), live_blocks
+                ):
+                    saw_block_lists = True
+
+        if _collect_block_ids(window_dict.get("blocks"), live_blocks):
             saw_block_lists = True
-            for block in blocks:
-                if isinstance(block, str) and block:
-                    live_blocks.add(block)
-                elif isinstance(block, dict):
-                    block_id = _non_empty_str(block.get("block_id")) or _non_empty_str(
-                        block.get("id")
-                    )
-                    if block_id is not None:
-                        live_blocks.add(block_id)
 
     return focused, (live_blocks if saw_block_lists else None)
 
@@ -309,12 +361,9 @@ class NotificationTracker:
             is a session ID when session_view_changed lacked inline focus fields
             while notifications are active.
         """
-        event_type = _normalize_event_type(event)
-        payload = _extract_payload(event)
-        block_id = _extract_block_id(event, payload)
-        session_id = _extract_session_id(event, payload)
+        event_type, payload, block_id, session_id = _unwrap_event(event)
 
-        if event_type == "terminal.program_status_changed":
+        if event_type in ("terminal.program_status_changed", "program_status_changed"):
             if block_id is None:
                 return None, None
             status = _extract_program_status(payload)
@@ -327,7 +376,12 @@ class NotificationTracker:
                 return self._clear_block(block_id), None
             return None, None
 
-        if event_type == "terminal.desktop_notification":
+        if event_type in ("terminal.program_status_removed", "program_status_removed"):
+            if block_id is None:
+                return None, None
+            return self._clear_block(block_id), None
+
+        if event_type in ("terminal.desktop_notification", "desktop_notification"):
             if block_id is None:
                 return None, None
             return self._mark_waiting(block_id, session_id), None

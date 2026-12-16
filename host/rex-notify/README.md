@@ -9,8 +9,9 @@ or more Rex panes need attention.
 - **Triggers `ON`:** `terminal.program_status_changed` with status `blocked`,
   `finished`, `failed` (or OSC 7501 `done` / `error`), and
   `terminal.desktop_notification`.
-- **Clears a pane:** the pane returns to `working` / `idle`, closes
-  (`block_closed`), or becomes the focused block (`session_view_changed`).
+- **Clears a pane:** the pane returns to `working` / `idle`, clears status
+  (`program_status_removed`), closes (`block_closed`), or becomes the focused
+  block (`session_view_changed`).
 - **Stays `ON`** while at least one pane is waiting; transitions `ON → OFF` when
   the last waiting pane clears or if `rex events` disconnects.
 - **Local dismiss:** tapping `ESC` on the Geonix clears the active pulse
@@ -21,13 +22,11 @@ or more Rex panes need attention.
 
 ## 1. Non-root `/dev/hidraw*` access (`udev`)
 
-Find the Geonix Rev25 USB vendor and product IDs with `lsusb`, substitute them
-into `99-geonix-hidraw.rules`, and install the rule:
+Install the udev rule for the Geonix Rev25 (USB VID `0x36B0`, PID `0x313C`) and
+reload `udev`:
 
 ```bash
-lsusb
-sed 's/XXXX/<vendor_id>/; s/YYYY/<product_id>/' host/rex-notify/99-geonix-hidraw.rules \
-  | sudo tee /etc/udev/rules.d/99-geonix-hidraw.rules >/dev/null
+sudo cp host/rex-notify/99-geonix-hidraw.rules /etc/udev/rules.d/99-geonix-hidraw.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 

@@ -46,21 +46,22 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
     }
 }
 
-bool process_record_user(uint16_t keycode, keyrecord_t *record) {
+bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     if (keycode == KC_ESC && record->event.pressed && rex_notify_active) {
         rex_notify_active = false;
     }
-    return true;
+    return process_record_user(keycode, record);
 }
 
-bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
+bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
+    bool result = rgb_matrix_indicators_advanced_user(led_min, led_max);
     if (!rex_notify_active) {
-        return true;
+        return result;
     }
 
     uint8_t led = g_led_config.matrix_co[REX_NOTIFY_ESC_ROW][REX_NOTIFY_ESC_COL];
     if (led == NO_LED) {
-        return true;
+        return result;
     }
 
     uint32_t elapsed = timer_elapsed32(rex_notify_start);
@@ -75,5 +76,5 @@ bool rgb_matrix_indicators_advanced_user(uint8_t led_min, uint8_t led_max) {
         scale8(REX_NOTIFY_COLOR_G, level),
         scale8(REX_NOTIFY_COLOR_B, level)
     );
-    return true;
+    return result;
 }
