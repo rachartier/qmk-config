@@ -8,7 +8,7 @@
 #define REX_NOTIFY_LED_COL 0
 
 #define REX_NOTIFY_COLOR_R   255
-#define REX_NOTIFY_COLOR_G   40
+#define REX_NOTIFY_COLOR_G   105
 #define REX_NOTIFY_COLOR_B   0
 #define REX_NOTIFY_PERIOD_MS 1400UL
 
@@ -66,8 +66,10 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
 
     uint32_t elapsed = timer_elapsed32(rex_notify_start);
     uint8_t  phase   = (uint8_t)(((elapsed % REX_NOTIFY_PERIOD_MS) * 256UL) / REX_NOTIFY_PERIOD_MS);
-    // Offset by a quarter cycle so the pulse fades in smoothly from 0 to full brightness.
-    uint8_t level = sin8((uint8_t)(phase - 64));
+    // Offset by a quarter cycle so the pulse fades in from 0; quad ease-out keeps the breath bright.
+    uint8_t wave  = sin8((uint8_t)(phase - 64));
+    uint8_t inv   = 255 - wave;
+    uint8_t level = 255 - scale8(inv, inv);
 
     RGB_MATRIX_INDICATOR_SET_COLOR(
         led,
