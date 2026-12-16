@@ -2,8 +2,8 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet(0, 1)]
     [int]$State,
-    [int]$Vid = 0x36B0,
-    [int]$Pid = 0x313C,
+    [int]$VendorId = 0x36B0,
+    [int]$ProductId = 0x313C,
     [int]$UsagePage = 0xFF60
 )
 
@@ -68,12 +68,15 @@ public static class GeonixHidSender
     private static extern void HidD_GetHidGuid(out Guid hidGuid);
 
     [DllImport("hid.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool HidD_GetAttributes(IntPtr hidDeviceObject, ref HIDD_ATTRIBUTES attributes);
 
     [DllImport("hid.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool HidD_GetPreparsedData(IntPtr hidDeviceObject, out IntPtr preparsedData);
 
     [DllImport("hid.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool HidD_FreePreparsedData(IntPtr preparsedData);
 
     [DllImport("hid.dll", SetLastError = true)]
@@ -272,9 +275,9 @@ public static class GeonixHidSender
 }
 "@
 
-$rc = [GeonixHidSender]::Send([byte]$State, [uint16]$Vid, [uint16]$Pid, [uint16]$UsagePage)
+$rc = [GeonixHidSender]::Send([byte]$State, [uint16]$VendorId, [uint16]$ProductId, [uint16]$UsagePage)
 if ($rc -eq 2) {
-    [Console]::Error.WriteLine(("Geonix Raw HID device (VID 0x{0:X4}, PID 0x{1:X4}, UsagePage 0x{2:X4}) not found" -f $Vid, $Pid, $UsagePage))
+    [Console]::Error.WriteLine(("Geonix Raw HID device (VID 0x{0:X4}, PID 0x{1:X4}, UsagePage 0x{2:X4}) not found" -f $VendorId, $ProductId, $UsagePage))
 } elseif ($rc -ne 0) {
     [Console]::Error.WriteLine("Failed to write VIA Raw HID report to Geonix")
 }

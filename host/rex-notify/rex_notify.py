@@ -167,6 +167,7 @@ def _to_windows_path(path: Path) -> str | None:
     try:
         result = subprocess.run(
             ["wslpath", "-w", str(path)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -186,6 +187,7 @@ def _to_windows_path(path: Path) -> str | None:
 def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,

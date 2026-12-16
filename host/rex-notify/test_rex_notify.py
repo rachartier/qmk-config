@@ -602,6 +602,9 @@ class WindowsHidBackendTest(unittest.TestCase):
         script = WINDOWS_HID_SCRIPT.read_text(encoding="utf-8")
         for expected in ("0x36B0", "0x313C", "0xFF60", "0x07", "0x00", "0x01"):
             self.assertIn(expected, script)
+        # PowerShell reserves $PID as a read-only automatic variable.
+        self.assertNotIn("$Pid", script)
+        self.assertIn("[return: MarshalAs(UnmanagedType.U1)]", script)
 
 
 if __name__ == "__main__":
