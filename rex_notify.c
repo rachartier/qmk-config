@@ -4,15 +4,13 @@
 #define REX_NOTIFY_VIA_CHANNEL  id_custom_channel
 #define REX_NOTIFY_VIA_VALUE_ID 0x01
 
-#define REX_NOTIFY_ESC_ROW 1
-#define REX_NOTIFY_ESC_COL 0
+#define REX_NOTIFY_LED_ROW 0
+#define REX_NOTIFY_LED_COL 0
 
 #define REX_NOTIFY_COLOR_R   255
-#define REX_NOTIFY_COLOR_G   96
-#define REX_NOTIFY_COLOR_B   12
-#define REX_NOTIFY_MIN_LEVEL 24
-#define REX_NOTIFY_MAX_LEVEL 220
-#define REX_NOTIFY_PERIOD_MS 2000UL
+#define REX_NOTIFY_COLOR_G   40
+#define REX_NOTIFY_COLOR_B   0
+#define REX_NOTIFY_PERIOD_MS 1400UL
 
 static bool     rex_notify_active = false;
 static uint32_t rex_notify_start  = 0;
@@ -47,7 +45,9 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
 }
 
 bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
-    if (keycode == KC_ESC && record->event.pressed && rex_notify_active) {
+    bool is_notify_key = keycode == KC_ESC ||
+        (record->event.key.row == REX_NOTIFY_LED_ROW && record->event.key.col == REX_NOTIFY_LED_COL);
+    if (is_notify_key && record->event.pressed && rex_notify_active) {
         rex_notify_active = false;
     }
     return process_record_user(keycode, record);
@@ -59,16 +59,15 @@ bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
         return result;
     }
 
-    uint8_t led = g_led_config.matrix_co[REX_NOTIFY_ESC_ROW][REX_NOTIFY_ESC_COL];
+    uint8_t led = g_led_config.matrix_co[REX_NOTIFY_LED_ROW][REX_NOTIFY_LED_COL];
     if (led == NO_LED) {
         return result;
     }
 
     uint32_t elapsed = timer_elapsed32(rex_notify_start);
     uint8_t  phase   = (uint8_t)(((elapsed % REX_NOTIFY_PERIOD_MS) * 256UL) / REX_NOTIFY_PERIOD_MS);
-    // Offset by a quarter cycle so the pulse fades in from its minimum level.
-    uint8_t wave  = sin8((uint8_t)(phase - 64));
-    uint8_t level = REX_NOTIFY_MIN_LEVEL + scale8(wave, REX_NOTIFY_MAX_LEVEL - REX_NOTIFY_MIN_LEVEL);
+    // Offset by a quarter cycle so the pulse fades in smoothly from 0 to full brightness.
+    uint8_t level = sin8((uint8_t)(phase - 64));
 
     RGB_MATRIX_INDICATOR_SET_COLOR(
         led,
