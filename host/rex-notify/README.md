@@ -4,7 +4,7 @@ Zero-dependency Python 3 watcher that listens to `rex events --all --json` and d
 
 ## How it works
 
-- **Per-pane 4-slot column:** waiting panes fill rows 0–3 in arrival order and compact automatically as panes clear. Colors reflect status: `failed` / `error` in red `(255, 5, 5)`, `blocked` / `terminal.desktop_notification` in deep orange `(255, 15, 0)`, and `finished` / `done` in green `(0, 255, 0)`. A lower-priority status does not downgrade an already-waiting pane.
+- **Adaptive 4-slot column:** when 1 pane waits, the entire column (`rows 0–3`) lights in that pane's color (and any `Layer 3 + col 11` key jumps to it); when 2+ panes wait, each occupies one row (`0–3`) in arrival order and compacts automatically as panes clear. Colors reflect status: `failed` / `error` in red `(255, 5, 5)`, `blocked` / `terminal.desktop_notification` in deep orange `(255, 15, 0)`, and `finished` / `done` in green `(0, 90, 0)`. A lower-priority status does not downgrade an already-waiting pane.
 - **Clears a pane:** the pane returns to `working` / `idle`, clears status (`program_status_removed`), closes (`block_closed`), or becomes the focused block (`session_view_changed` or Alt+Tabbing back to Rex).
 - **Keyboard shortcuts (`Layer 3` held):**
   - `Layer 3 + col 11` (row 0–3, when lit) sends `F20`–`F23` to focus Rex and jump directly to that slot's pane.

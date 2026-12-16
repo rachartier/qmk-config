@@ -61,7 +61,7 @@ class ViaPacketTests(unittest.TestCase):
             ],
         )
         self.assertTrue(all(byte == 0 for byte in pkt[15:]))
-        self.assertEqual(format_slots_arg(slots), "255,15,0;0,255,0;255,5,5;0,0,0")
+        self.assertEqual(format_slots_arg(slots), "255,15,0;0,90,0;255,5,5;0,0,0")
 
     def test_rejects_out_of_range_rgb_channel(self) -> None:
         with self.assertRaises(ValueError):
@@ -142,7 +142,7 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
             )
         )
         self.assertIn("-Slots", commands[0])
-        self.assertIn("255,15,0;0,255,0;255,5,5;0,0,0", commands[0])
+        self.assertIn("255,15,0;0,90,0;255,5,5;0,0,0", commands[0])
 
         with self.assertLogs("rex_notify", level="WARNING"):
             self.assertFalse(send_windows_hid_slots_packet(slots, find_powershell=lambda: None))
@@ -247,8 +247,12 @@ class NotificationTrackerTests(unittest.TestCase):
                 },
             }
         )
-        self.assertEqual(tracker.slot_colors, (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF))
+        self.assertEqual(
+            tracker.slot_colors,
+            (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED),
+        )
         self.assertEqual(tracker.waiting_slot_target(0), ("blk-1", "sess-1"))
+        self.assertEqual(tracker.waiting_slot_target(3), ("blk-1", "sess-1"))
 
     def test_lower_priority_status_does_not_downgrade_same_block(self) -> None:
         tracker = NotificationTracker()
@@ -318,6 +322,29 @@ class NotificationTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.waiting_slot_target(0), ("b2", "s-b2"))
         self.assertEqual(tracker.waiting_slot_target(3), ("b5", "s-b5"))
 
+    def test_single_notification_uses_full_column_and_splits_on_second(self) -> None:
+        tracker = NotificationTracker()
+        tracker.mark_waiting("b1", "s1", "finished")
+        self.assertEqual(
+            tracker.slot_colors,
+            (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
+        )
+        self.assertEqual(tracker.waiting_slot_target(2), ("b1", "s1"))
+
+        tracker.mark_waiting("b2", "s2", "blocked")
+        self.assertEqual(
+            tracker.slot_colors,
+            (COLOR_FINISHED, COLOR_BLOCKED, SLOT_OFF, SLOT_OFF),
+        )
+        self.assertIsNone(tracker.waiting_slot_target(2))
+
+        tracker.clear_block("b1")
+        self.assertEqual(
+            tracker.slot_colors,
+            (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED),
+        )
+        self.assertEqual(tracker.waiting_slot_target(2), ("b2", "s2"))
+
 
 class EventStreamTests(unittest.TestCase):
     def test_jump_to_slot_jump_to_waiting_and_clear_all(self) -> None:
@@ -364,11 +391,11 @@ class EventStreamTests(unittest.TestCase):
         self.assertEqual(
             sent,
             [
-                (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
                 (COLOR_FINISHED, COLOR_BLOCKED, SLOT_OFF, SLOT_OFF),
                 (COLOR_FINISHED, COLOR_BLOCKED, COLOR_FAILED, SLOT_OFF),
                 (COLOR_FINISHED, COLOR_FAILED, SLOT_OFF, SLOT_OFF),
-                (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
                 EMPTY_SLOTS,
             ],
         )
@@ -427,7 +454,7 @@ class EventStreamTests(unittest.TestCase):
         self.assertEqual(
             sent,
             [
-                (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
                 (COLOR_FINISHED, COLOR_BLOCKED, SLOT_OFF, SLOT_OFF),
                 EMPTY_SLOTS,
             ],
@@ -472,9 +499,9 @@ class EventStreamTests(unittest.TestCase):
         self.assertEqual(
             sent,
             [
-                (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
                 (COLOR_FINISHED, COLOR_BLOCKED, SLOT_OFF, SLOT_OFF),
-                (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED),
                 EMPTY_SLOTS,
             ],
         )
@@ -519,7 +546,7 @@ class EventStreamTests(unittest.TestCase):
         self.assertEqual(
             sent,
             [
-                (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED),
                 EMPTY_SLOTS,
             ],
         )
@@ -547,7 +574,7 @@ class EventStreamTests(unittest.TestCase):
 
         process_event_stream(events, send_slot_colors=fake_send)
 
-        expected_lit: SlotColors = (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
+        expected_lit: SlotColors = (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED)
         self.assertEqual(attempts, [expected_lit, expected_lit, EMPTY_SLOTS])
 
     def test_disconnect_clears_active_slots_and_ignores_malformed_json(self) -> None:
@@ -569,7 +596,7 @@ class EventStreamTests(unittest.TestCase):
         self.assertEqual(
             sent,
             [
-                (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF),
+                (COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED, COLOR_FINISHED),
                 EMPTY_SLOTS,
             ],
         )

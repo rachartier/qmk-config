@@ -41,7 +41,7 @@ type SlotColors = tuple[RgbColor, RgbColor, RgbColor, RgbColor]
 
 SLOT_OFF: RgbColor = (0, 0, 0)
 EMPTY_SLOTS: SlotColors = (SLOT_OFF, SLOT_OFF, SLOT_OFF, SLOT_OFF)
-COLOR_FINISHED: RgbColor = (0, 255, 0)
+COLOR_FINISHED: RgbColor = (0, 90, 0)
 COLOR_BLOCKED: RgbColor = (255, 15, 0)
 COLOR_FAILED: RgbColor = (255, 5, 5)
 
@@ -474,7 +474,10 @@ class NotificationTracker:
 
     @property
     def slot_colors(self) -> SlotColors:
-        """Compacted 4-slot RGB tuple for the first four waiting blocks in arrival order."""
+        """Full-column RGB when 1 block waits, or compacted 4-slot RGB for 2+ blocks."""
+        if len(self._waiting_blocks) == 1:
+            color = STATUS_COLORS.get(next(iter(self._waiting_blocks.values())), COLOR_BLOCKED)
+            return (color, color, color, color)
         colors: list[RgbColor] = [
             STATUS_COLORS.get(status, COLOR_BLOCKED)
             for status in list(self._waiting_blocks.values())[:REX_NOTIFY_SLOT_COUNT]
@@ -523,10 +526,13 @@ class NotificationTracker:
             self.clear_block(block_id)
 
     def waiting_slot_target(self, slot: int) -> tuple[str, str | None] | None:
-        """Returns (block_id, session_id) for the compacted slot index (0..3), or None."""
+        """Returns (block_id, session_id) for slot index (0..3), or None."""
         if not 0 <= slot < REX_NOTIFY_SLOT_COUNT:
             return None
         block_ids = list(self._waiting_blocks)
+        if len(block_ids) == 1:
+            block_id = block_ids[0]
+            return block_id, self._block_sessions.get(block_id)
         if slot >= len(block_ids):
             return None
         block_id = block_ids[slot]

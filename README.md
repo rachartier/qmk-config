@@ -4,7 +4,7 @@ QMK userspace for the Chosfox Geonix Rev25 (`chosfox/geonix_rev25/geonix40`) and
 
 ## How it works
 
-When an AI CLI or long-running command in Rex needs attention, the host watcher sends a 4-slot VIA Raw HID packet (`0x02`) to the Geonix Rev25 and runs a synchronized vertical breathing wave down the rightmost column (`col 11`, one slot per waiting pane) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or dismissed with `Layer 3 + ESC` (`Layer 3 + col 11` jumps to a specific slot; `Layer 3 + Space` jumps to the highest-priority waiting pane).
+When an AI CLI or long-running command in Rex needs attention, the host watcher sends a 4-slot VIA Raw HID packet (`0x02`) to the Geonix Rev25 and runs a synchronized vertical breathing wave down the rightmost column (`col 11`: the full column lights when 1 pane waits, splitting into 1 row per pane when 2+ wait) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or dismissed with `Layer 3 + ESC` (`Layer 3 + col 11` jumps to a slot, or to the single waiting pane; `Layer 3 + Space` jumps to the highest-priority waiting pane).
 
 ```mermaid
 flowchart LR
