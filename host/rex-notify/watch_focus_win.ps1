@@ -349,6 +349,7 @@ public static class RexWindowsBridge
 }
 "@
 
-Add-Type -TypeDefinition ($hidSource + "`n" + $bridgeSource)
+$hidClass = $hidSource -replace '(?m)^using\s+[^;]+;\r?\n', ''
+Add-Type -TypeDefinition ($bridgeSource + "`n" + $hidClass)
 
 [RexWindowsBridge]::Run($ProcessNames, [uint16]$VendorId, [uint16]$ProductId, [uint16]$UsagePage)
