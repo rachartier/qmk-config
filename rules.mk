@@ -3,7 +3,8 @@ MOUSEKEY_ENABLE = yes
 endif
 
 ifeq ($(KEYBOARD), chosfox/geonix_rev25/geonix40)
-VIA_ENABLE = yes
+VIA_ENABLE = no
+RAW_ENABLE = yes
 RGB_MATRIX_CUSTOM_USER = yes
 SRC += rex_notify.c
 endif

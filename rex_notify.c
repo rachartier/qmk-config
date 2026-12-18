@@ -1,8 +1,11 @@
 #include QMK_KEYBOARD_H
 #include <lib/lib8tion/lib8tion.h>
+#include "raw_hid.h"
 
-#define REX_NOTIFY_VIA_CHANNEL        id_custom_channel
-#define REX_NOTIFY_VIA_SLOTS_VALUE_ID 0x02
+#define REX_NOTIFY_HID_CMD_SET        0x07
+#define REX_NOTIFY_HID_CMD_GET        0x08
+#define REX_NOTIFY_HID_CHANNEL        0x00
+#define REX_NOTIFY_HID_SLOTS_VALUE_ID 0x02
 
 #define REX_NOTIFY_LED_COL    11
 #define REX_NOTIFY_SLOTS      4
@@ -113,21 +116,15 @@ static bool rex_notify_any_visible(void) {
     return visible;
 }
 
-void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
-    uint8_t *command_id = &(data[0]);
-    uint8_t *channel_id = &(data[1]);
-    uint8_t *value_id   = &(data[2]);
-    uint8_t *value_data = &(data[3]);
-
-    if (length < 4 || *channel_id != REX_NOTIFY_VIA_CHANNEL || *value_id != REX_NOTIFY_VIA_SLOTS_VALUE_ID) {
-        *command_id = id_unhandled;
+void raw_hid_receive(uint8_t *data, uint8_t length) {
+    if (length < 4 || data[1] != REX_NOTIFY_HID_CHANNEL || data[2] != REX_NOTIFY_HID_SLOTS_VALUE_ID) {
         return;
     }
 
-    switch (*command_id) {
-        case id_custom_set_value: {
+    uint8_t *value_data = &(data[3]);
+    switch (data[0]) {
+        case REX_NOTIFY_HID_CMD_SET: {
             if (length < 3 + REX_NOTIFY_SLOTS * 3) {
-                *command_id = id_unhandled;
                 return;
             }
             uint32_t now = timer_read32();
@@ -137,7 +134,7 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
             }
             break;
         }
-        case id_custom_get_value: {
+        case REX_NOTIFY_HID_CMD_GET: {
             uint8_t mask = 0;
             for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
                 if (rex_notify_slots[i].active) {
@@ -145,12 +142,10 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
                 }
             }
             value_data[0] = mask;
+            raw_hid_send(data, length);
             break;
         }
-        case id_custom_save:
-            break;
         default:
-            *command_id = id_unhandled;
             break;
     }
 }
