@@ -1,3 +1,4 @@
 firmware-out/
 __pycache__/
 *.pyc
+host/rex-notify/rex-bridge.exe

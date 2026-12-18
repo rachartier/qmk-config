@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import sys
@@ -25,16 +24,14 @@ REX_NOTIFY_SLOT_COUNT = 4
 VIA_PACKET_SIZE = 32
 HIDRAW_REPORT_ID = 0x00
 RAW_HID_USAGE_PAGE = 0xFF60
+GEONIX_VENDOR_ID = 0x36B0
+GEONIX_PRODUCT_ID = 0x313C
 
 SYSFS_HIDRAW_ROOT = Path("/sys/class/hidraw")
 DEV_ROOT = Path("/dev")
 PROC_VERSION_PATH = Path("/proc/version")
-WINDOWS_HID_SCRIPT = Path(__file__).resolve().with_name("send_hid_win.ps1")
-WINDOWS_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("watch_focus_win.ps1")
+WINDOWS_BRIDGE_EXE = Path(__file__).resolve().with_name("rex-bridge.exe")
 INSPECT_ALL_SESSIONS = "*"
-WSL_POWERSHELL_FALLBACK = Path(
-    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-)
 
 type RgbColor = tuple[int, int, int]
 type SlotColors = tuple[RgbColor, RgbColor, RgbColor, RgbColor]
@@ -145,17 +142,47 @@ def has_usage_page(descriptor: bytes, target_page: int = RAW_HID_USAGE_PAGE) -> 
     return False
 
 
+def _matches_hid_vid_pid(uevent_text: str, vendor_id: int, product_id: int) -> bool:
+    """Returns whether sysfs HID uevent text reports matching hex vendor and product IDs."""
+    for raw_line in uevent_text.splitlines():
+        key, sep, value = raw_line.strip().partition("=")
+        if not sep or key != "HID_ID":
+            continue
+        parts = value.split(":")
+        if len(parts) != 3:
+            return False
+        try:
+            vid = int(parts[1], 16)
+            pid = int(parts[2], 16)
+        except ValueError:
+            return False
+        return vid == vendor_id and pid == product_id
+    return False
+
+
 def find_hidraw_device(
     sysfs_root: Path = SYSFS_HIDRAW_ROOT,
     dev_root: Path = DEV_ROOT,
+    *,
+    vendor_id: int = GEONIX_VENDOR_ID,
+    product_id: int = GEONIX_PRODUCT_ID,
 ) -> Path | None:
-    """Finds the first /dev/hidraw* node advertising the QMK Raw HID usage page."""
+    """Finds the first /dev/hidraw* node matching the Geonix VID/PID and Raw HID usage page."""
     try:
         entries = sorted(sysfs_root.iterdir(), key=lambda entry: entry.name)
     except OSError:
         return None
 
     for entry in entries:
+        uevent_path = entry / "device" / "uevent"
+        try:
+            uevent_text = uevent_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        if not _matches_hid_vid_pid(uevent_text, vendor_id, product_id):
+            continue
+
         descriptor_path = entry / "device" / "report_descriptor"
         try:
             descriptor = descriptor_path.read_bytes()
@@ -207,36 +234,6 @@ def is_wsl(proc_version_path: Path = PROC_VERSION_PATH) -> bool:
     return "microsoft" in version_text.lower()
 
 
-def _find_powershell() -> str | None:
-    found = shutil.which("powershell.exe")
-    if found is not None:
-        return found
-    if WSL_POWERSHELL_FALLBACK.is_file():
-        return str(WSL_POWERSHELL_FALLBACK)
-    return None
-
-
-def _to_windows_path(path: Path) -> str | None:
-    try:
-        result = subprocess.run(
-            ["wslpath", "-w", str(path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        LOGGER.warning("Failed to convert %s with wslpath: %s", path, exc)
-        return None
-
-    win_path = result.stdout.strip()
-    if result.returncode != 0 or not win_path:
-        LOGGER.warning("wslpath -w %s exited with %d", path, result.returncode)
-        return None
-    return win_path
-
-
 def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -251,30 +248,20 @@ def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 def send_windows_hid_slots_packet(
     slots: SlotColors,
     *,
-    script_path: Path = WINDOWS_HID_SCRIPT,
-    find_powershell: Callable[[], str | None] = _find_powershell,
-    to_windows_path: Callable[[Path], str | None] = _to_windows_path,
+    bridge_exe: Path = WINDOWS_BRIDGE_EXE,
     run_command: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_windows_command,
 ) -> bool:
-    """Sends the 4-slot VIA notification packet via a one-shot Windows PowerShell helper."""
-    powershell = find_powershell()
-    if powershell is None:
-        LOGGER.warning("powershell.exe not found; cannot reach Windows HID from WSL2")
-        return False
-
-    win_script = to_windows_path(script_path)
-    if win_script is None:
+    """Sends the 4-slot Raw HID notification packet via the compiled Windows bridge helper."""
+    if not bridge_exe.is_file():
+        LOGGER.warning(
+            "%s not found; run host/rex-notify/build_bridge.sh on WSL2",
+            bridge_exe,
+        )
         return False
 
     cmd = [
-        powershell,
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        win_script,
-        "-Slots",
+        str(bridge_exe),
+        "--slots",
         format_slots_arg(slots),
     ]
     try:
@@ -761,33 +748,21 @@ def focus_rex_block(block_id: str, session_id: str | None = None) -> bool:
 def _start_windows_bridge(
     *,
     detect_wsl: Callable[[], bool] = is_wsl,
-    script_path: Path = WINDOWS_BRIDGE_SCRIPT,
-    find_powershell: Callable[[], str | None] = _find_powershell,
-    to_windows_path: Callable[[Path], str | None] = _to_windows_path,
+    bridge_exe: Path = WINDOWS_BRIDGE_EXE,
 ) -> subprocess.Popen[str] | None:
-    if not detect_wsl() or not script_path.is_file():
+    if not detect_wsl():
         return None
 
-    powershell = find_powershell()
-    if powershell is None:
+    if not bridge_exe.is_file():
+        LOGGER.warning(
+            "%s not found; run host/rex-notify/build_bridge.sh for Windows focus/hotkeys",
+            bridge_exe,
+        )
         return None
 
-    win_script = to_windows_path(script_path)
-    if win_script is None:
-        return None
-
-    cmd = [
-        powershell,
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        win_script,
-    ]
     try:
         return subprocess.Popen(
-            cmd,
+            [str(bridge_exe)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

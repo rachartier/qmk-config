@@ -4,13 +4,13 @@ QMK userspace for the Chosfox Geonix Rev25 (`chosfox/geonix_rev25/geonix40`) and
 
 ## How it works
 
-When an AI CLI or long-running command in Rex needs attention, the host watcher sends a 4-slot VIA Raw HID packet (`0x02`) to the Geonix Rev25 and runs a synchronized vertical breathing wave down the rightmost column (`col 11`: the full column lights when 1 pane waits, splitting into 1 row per pane when 2+ wait) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or dismissed with `Layer 3 + ESC` (`Layer 3 + col 11` jumps to a slot, or to the single waiting pane; `Layer 3 + Space` jumps to the highest-priority waiting pane).
+When an AI CLI or long-running command in Rex needs attention, the host watcher sends a 4-slot Raw HID packet (`0x02`) to the Geonix Rev25 and runs a synchronized vertical breathing wave down the rightmost column (`col 11`: the full column lights when 1 pane waits, splitting into 1 row per pane when 2+ wait) colored by status (`failed`/`error` red, `blocked` orange, `finished`/`done` green) until the pane is focused, resumes, or dismissed with `Layer 3 + ESC` (`Layer 3 + col 11` jumps to a slot, or to the single waiting pane; `Layer 3 + Space` jumps to the highest-priority waiting pane).
 
 ```mermaid
 flowchart LR
     A[CLI emits status or notification] --> B[Rex streams server event]
     B --> C[rex_notify.py tracks up to 4 slots]
-    C -- slots change --> D[Send VIA HID 0x02 4-slot RGB packet]
+    C -- slots change --> D[Send Raw HID 0x02 4-slot RGB packet]
     D --> E[Geonix animates lit col 11 slots]
     E -- Layer 3 + col 11 / Space / ESC --> F[F19-F24 jump or clear via bridge]
     F --> C
@@ -21,7 +21,7 @@ flowchart LR
 - GitHub Actions (`ghcr.io/qmk/qmk_cli`) or local `qmk` CLI + `arm-none-eabi-gcc` for building firmware
 - Python 3 (stdlib only) for `host/rex-notify/rex_notify.py`
 - `rex` CLI on `PATH`
-- On WSL2: Windows `powershell.exe` and `wslpath` (built in)
+- On WSL2: compiled `host/rex-notify/rex-bridge.exe` (cross-compile once on Linux via `./host/rex-notify/build_bridge.sh` using `x86_64-w64-mingw32-gcc`)
 - On native Linux: `udev` permission on `/dev/hidraw*`
 
 ## Building and flashing
@@ -49,19 +49,25 @@ Enter bootloader mode on the Geonix Rev25 by holding `F` (`LT(4, KC_F)`) and pre
 
 ### WSL2 (Windows host)
 
-`rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/watch_focus_win.ps1` (with `host/rex-notify/send_hid_win.ps1` as one-shot fallback) using `powershell.exe`. No `udev` rule or `usbipd` passthrough is needed.
+`rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/rex-bridge.exe` (no PowerShell, no `udev` rule, and no `usbipd` passthrough are needed).
+
+Build the bridge once on WSL2:
+
+```bash
+./host/rex-notify/build_bridge.sh
+```
 
 Test the column slots directly:
 
 ```bash
 # Light all 4 slots with default deep orange (255, 15, 0)
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 1
+./host/rex-notify/rex-bridge.exe --state 1
 
 # Turn all 4 slots OFF (or press Layer 3 + ESC on the keyboard)
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 0
+./host/rex-notify/rex-bridge.exe --state 0
 
 # Set each of the 4 slots independently (row 0..3 as r,g,b)
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" -Slots "255,15,0;0,255,0;255,5,5;0,0,0"
+./host/rex-notify/rex-bridge.exe --slots "255,15,0;0,90,0;255,5,5;0,0,0"
 ```
 
 Run the Rex watcher:
@@ -72,7 +78,7 @@ python3 host/rex-notify/rex_notify.py
 
 ### Native Linux
 
-Install the `udev` rule for the Geonix Rev25 (USB VID `0x36B0`, PID `0x313C`):
+Install the `udev` rule for the Geonix Rev25 Raw HID interface (USB VID `0x36B0`, PID `0x313C`, interface `01` only):
 
 ```bash
 sudo cp host/rex-notify/99-geonix-hidraw.rules /etc/udev/rules.d/99-geonix-hidraw.rules
@@ -123,8 +129,10 @@ Defaults in `rex_notify.c` and `rgb_matrix_user.inc`:
 
 ```c
 // rex_notify.c
-#define REX_NOTIFY_VIA_CHANNEL        id_custom_channel // VIA custom channel (0x00)
-#define REX_NOTIFY_VIA_SLOTS_VALUE_ID 0x02              // 4-slot RGB custom value ID
+#define REX_NOTIFY_HID_CMD_SET        0x07              // Set 4-slot RGB command
+#define REX_NOTIFY_HID_CMD_GET        0x08              // Query active slot mask command
+#define REX_NOTIFY_HID_CHANNEL        0x00              // Raw HID channel ID
+#define REX_NOTIFY_HID_SLOTS_VALUE_ID 0x02              // 4-slot RGB value ID
 #define REX_NOTIFY_LED_COL            11                // Matrix column (rightmost column)
 #define REX_NOTIFY_SLOTS              4                 // Rows 0..3
 #define REX_NOTIFY_JUMP_LAYER         3                 // Layer held for jump/dismiss
@@ -147,4 +155,4 @@ Defaults in `rex_notify.c` and `rgb_matrix_user.inc`:
 #define MAX_BRIGHTNESS   255 // Peak key-press brightness
 ```
 
-See [host/rex-notify/README.md](host/rex-notify/README.md) for the VIA packet layout and watcher details.
+See [host/rex-notify/README.md](host/rex-notify/README.md) for the Raw HID packet layout and watcher details.

@@ -1,6 +1,6 @@
 # Rex Notification Driver
 
-Zero-dependency Python 3 watcher that listens to `rex events --all --json` and drives up to 4 per-pane notification slots on the Geonix Rev25 rightmost column (`col 11`, rows 0–3) over VIA Raw HID whenever Rex panes need attention.
+Zero-dependency Python 3 watcher that listens to `rex events --all --json` and drives up to 4 per-pane notification slots on the Geonix Rev25 rightmost column (`col 11`, rows 0–3) over QMK Raw HID whenever Rex panes need attention.
 
 ## How it works
 
@@ -10,13 +10,13 @@ Zero-dependency Python 3 watcher that listens to `rex events --all --json` and d
   - `Layer 3 + col 11` (row 0–3, when lit) sends `F20`–`F23` to focus Rex and jump directly to that slot's pane.
   - `Layer 3 + Space` sends `F24` to jump to the highest-priority, most recent waiting pane.
   - `Layer 3 + ESC` fades out all active slots immediately in firmware and sends `F19` to clear the watcher state.
-- **VIA packet:** 32-byte custom value write (`0x07, 0x00, 0x02, R0, G0, B0, R1, G1, B1, R2, G2, B2, R3, G3, B3, ...`) sent over `/dev/hidraw*` (native Linux) or `watch_focus_win.ps1` / `send_hid_win.ps1` via `powershell.exe` (auto-selected on WSL2) to the Geonix Raw HID interface advertising usage page `0xFF60`. `(0, 0, 0)` turns a slot off.
+- **Raw HID packet:** 32-byte report (`0x07, 0x00, 0x02, R0, G0, B0, R1, G1, B1, R2, G2, B2, R3, G3, B3, ...`) sent over `/dev/hidraw*` (native Linux) or `rex-bridge.exe` (auto-selected on WSL2) to the Geonix Raw HID interface advertising usage page `0xFF60`. `(0, 0, 0)` turns a slot off.
 
 ## Permissions
 
 ### Native Linux (`udev`)
 
-Install the udev rule for the Geonix Rev25 (USB VID `0x36B0`, PID `0x313C`) and reload `udev`:
+Install the udev rule for the Geonix Rev25 Raw HID interface (USB VID `0x36B0`, PID `0x313C`, interface `01` only) and reload `udev`:
 
 ```bash
 sudo cp host/rex-notify/99-geonix-hidraw.rules /etc/udev/rules.d/99-geonix-hidraw.rules
@@ -27,19 +27,25 @@ Unplug and replug the keyboard if permissions do not update immediately.
 
 ### WSL2 (Windows host)
 
-No `udev` rule or `usbipd` passthrough is needed. `rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/watch_focus_win.ps1` (sharing `host/rex-notify/geonix_hid.cs` with `send_hid_win.ps1`), which sends HID slot reports, watches Windows foreground focus, and listens for the global `F19`–`F24` jump/clear hotkeys.
+No `udev` rule or `usbipd` passthrough is needed. `rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/rex-bridge.exe` (cross-compiled from `host/rex-notify/rex_bridge.c` via `x86_64-w64-mingw32-gcc`), which sends HID slot reports, watches Windows foreground focus, and listens for the global `F19`–`F24` jump/clear hotkeys as a standalone native Win32 binary.
+
+Build the bridge once on WSL2:
+
+```bash
+./host/rex-notify/build_bridge.sh
+```
 
 Test the LEDs directly from WSL2:
 
 ```bash
 # Light all 4 slots in deep orange (255, 15, 0)
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 1
+./host/rex-notify/rex-bridge.exe --state 1
 
 # Turn all 4 slots OFF
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" 0
+./host/rex-notify/rex-bridge.exe --state 0
 
 # Set each of the 4 slots independently (row 0..3 as r,g,b)
-/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w host/rex-notify/send_hid_win.ps1)" -Slots "255,15,0;0,255,0;255,5,5;0,0,0"
+./host/rex-notify/rex-bridge.exe --slots "255,15,0;0,90,0;255,5,5;0,0,0"
 ```
 
 ## Run the watcher

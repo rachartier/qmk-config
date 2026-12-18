@@ -22,8 +22,7 @@ from rex_notify import (
     VIA_COMMAND_CUSTOM_SET_VALUE,
     VIA_CUSTOM_CHANNEL,
     VIA_PACKET_SIZE,
-    WINDOWS_BRIDGE_SCRIPT,
-    WINDOWS_HID_SCRIPT,
+    WINDOWS_BRIDGE_EXE,
     NotificationTracker,
     SlotColors,
     _make_bridge_slot_sender,
@@ -82,14 +81,36 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
             dev.mkdir()
 
             (sysfs / "hidraw0" / "device").mkdir(parents=True)
+            (sysfs / "hidraw0" / "device" / "uevent").write_text(
+                "HID_ID=0003:000036B0:0000313C\n", encoding="utf-8"
+            )
             (sysfs / "hidraw0" / "device" / "report_descriptor").write_bytes(KEYBOARD_DESCRIPTOR)
+
             (sysfs / "hidraw1" / "device").mkdir(parents=True)
+            (sysfs / "hidraw1" / "device" / "uevent").write_text(
+                "HID_ID=0003:00001234:00005678\n", encoding="utf-8"
+            )
             (sysfs / "hidraw1" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
 
-            found = find_hidraw_device(sysfs_root=sysfs, dev_root=dev)
-            self.assertEqual(found, dev / "hidraw1")
+            (sysfs / "hidraw2" / "device").mkdir(parents=True)
+            (sysfs / "hidraw2" / "device" / "uevent").write_text(
+                "HID_ID=malformed\n", encoding="utf-8"
+            )
+            (sysfs / "hidraw2" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
 
-            fake_dev = dev / "hidraw1"
+            (sysfs / "hidraw3" / "device").mkdir(parents=True)
+            (sysfs / "hidraw3" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
+
+            (sysfs / "hidraw4" / "device").mkdir(parents=True)
+            (sysfs / "hidraw4" / "device" / "uevent").write_text(
+                "HID_ID=0003:000036B0:0000313C\n", encoding="utf-8"
+            )
+            (sysfs / "hidraw4" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
+
+            found = find_hidraw_device(sysfs_root=sysfs, dev_root=dev)
+            self.assertEqual(found, dev / "hidraw4")
+
+            fake_dev = dev / "hidraw4"
             fake_dev.write_bytes(b"")
             slots: SlotColors = (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
             self.assertTrue(send_hidraw_slots_packet(slots, find_device=lambda: fake_dev))
@@ -133,40 +154,53 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
             commands.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        self.assertTrue(
-            send_windows_hid_slots_packet(
-                slots,
-                find_powershell=lambda: "powershell.exe",
-                to_windows_path=lambda _p: r"C:\send_hid_win.ps1",
-                run_command=fake_run,
-            )
-        )
-        self.assertIn("-Slots", commands[0])
-        self.assertIn("255,15,0;0,90,0;255,5,5;0,0,0", commands[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "rex-bridge.exe"
+            fake_exe.write_bytes(b"MZ")
 
-        with self.assertLogs("rex_notify", level="WARNING"):
-            self.assertFalse(send_windows_hid_slots_packet(slots, find_powershell=lambda: None))
+            self.assertTrue(
+                send_windows_hid_slots_packet(
+                    slots,
+                    bridge_exe=fake_exe,
+                    run_command=fake_run,
+                )
+            )
+            self.assertEqual(
+                commands[0],
+                [str(fake_exe), "--slots", "255,15,0;0,90,0;255,5,5;0,0,0"],
+            )
+
+            with self.assertLogs("rex_notify", level="WARNING"):
+                self.assertFalse(
+                    send_windows_hid_slots_packet(
+                        slots,
+                        bridge_exe=Path(tmp) / "missing.exe",
+                    )
+                )
 
     def test_windows_scripts_contain_expected_bindings(self) -> None:
-        hid_cs = WINDOWS_HID_SCRIPT.with_name("geonix_hid.cs").read_text(encoding="utf-8")
-        for expected in ("GeonixHidSender", "WriteFile", "HidP_GetCaps", "0x07"):
-            self.assertIn(expected, hid_cs)
+        notify_dir = WINDOWS_BRIDGE_EXE.parent
+        self.assertFalse((notify_dir / "watch_focus_win.ps1").exists())
+        self.assertFalse((notify_dir / "send_hid_win.ps1").exists())
+        self.assertFalse((notify_dir / "rex_bridge.cs").exists())
+        self.assertFalse((notify_dir / "geonix_hid.cs").exists())
 
-        hid_script = WINDOWS_HID_SCRIPT.read_text(encoding="utf-8")
-        for expected in ("geonix_hid.cs", "0x36B0", "0x313C", "0xFF60", "0x02"):
-            self.assertIn(expected, hid_script)
-        self.assertNotIn("0x01", hid_script)
-        self.assertNotIn("$Pid", hid_script)
-
-        bridge = WINDOWS_BRIDGE_SCRIPT.read_text(encoding="utf-8")
+        bridge_c = (notify_dir / "rex_bridge.c").read_text(encoding="utf-8")
         for expected in (
-            "geonix_hid.cs",
-            "GeonixHidSender",
+            "WriteFile",
+            "HidP_GetCaps",
+            "0x07",
+            "0x36B0",
+            "0x313C",
+            "0xFF60",
+            "0x02",
+            "--slots",
+            "--state",
             "SetWinEventHook",
             "GetForegroundWindow",
             "host_app_focus",
             "RegisterHotKey",
-            "PostThreadMessage",
+            "PostThreadMessageW",
             "WM_QUIT",
             "VK_F19",
             "VK_F20",
@@ -176,7 +210,11 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
             "jump_to_waiting",
             "SetForegroundWindow",
         ):
-            self.assertIn(expected, bridge)
+            self.assertIn(expected, bridge_c)
+
+        build_sh = (notify_dir / "build_bridge.sh").read_text(encoding="utf-8")
+        for expected in ("x86_64-w64-mingw32-gcc", "rex_bridge.c", "rex-bridge.exe"):
+            self.assertIn(expected, build_sh)
 
     def test_bridge_slot_sender_writes_and_falls_back_on_error(self) -> None:
         slots: SlotColors = (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
