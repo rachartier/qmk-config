@@ -15,7 +15,7 @@
 
 #define REX_NOTIFY_PERIOD_MS     1900UL
 #define REX_NOTIFY_ROW_DELAY_MS  35UL
-#define REX_NOTIFY_SWELL_RISE_MS 420UL
+#define REX_NOTIFY_SWELL_RISE_MS 140UL
 #define REX_NOTIFY_SWELL_HOLD_MS 90UL
 #define REX_NOTIFY_SYNC_BLEND_MS 240UL
 #define REX_NOTIFY_BREATH_INHALE 102U
@@ -204,6 +204,11 @@ static uint8_t rex_notify_ease_in_out_sine(uint8_t t) {
     return sin8((uint8_t)(192U + (t >> 1)));
 }
 
+static uint8_t rex_notify_ease_out_quad(uint8_t t) {
+    uint8_t inv = (uint8_t)(255U - t);
+    return (uint8_t)(255U - scale8(inv, inv));
+}
+
 static uint8_t rex_notify_breath_asym(uint8_t phase) {
     if (phase < REX_NOTIFY_BREATH_INHALE) {
         return rex_notify_ease_in_out_sine((uint8_t)(((uint16_t)phase * 255U) / REX_NOTIFY_BREATH_INHALE));
@@ -240,7 +245,7 @@ static void rex_notify_row_color(uint8_t row, uint8_t *r, uint8_t *g, uint8_t *b
 
     if (elapsed < REX_NOTIFY_SWELL_RISE_MS) {
         uint8_t u = (uint8_t)((elapsed * 255UL) / REX_NOTIFY_SWELL_RISE_MS);
-        level     = rex_notify_ease_in_out_sine(u);
+        level     = rex_notify_ease_out_quad(u);
     } else if (elapsed < swell_total) {
         level = 255;
     } else {
