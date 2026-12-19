@@ -22,7 +22,6 @@ flowchart LR
 - Python 3 (stdlib only) for `host/rex-notify/rex_notify.py`
 - `rex` CLI on `PATH`
 - On WSL2: compiled `host/rex-notify/rex-bridge.exe` (cross-compile once on Linux via `./host/rex-notify/build_bridge.sh` using `x86_64-w64-mingw32-gcc`)
-- On native Linux: `udev` permission on `/dev/hidraw*`
 
 ## Building and flashing
 
@@ -49,7 +48,7 @@ Enter bootloader mode on the Geonix Rev25 by holding `F` (`LT(4, KC_F)`) and pre
 
 ### WSL2 (Windows host)
 
-`rex_notify.py` auto-detects WSL2 and launches `host/rex-notify/rex-bridge.exe` (no PowerShell, no `udev` rule, and no `usbipd` passthrough are needed).
+`rex_notify.py` launches `host/rex-notify/rex-bridge.exe` (no PowerShell, no `udev` rule, and no `usbipd` passthrough are needed).
 
 Build the bridge once on WSL2:
 
@@ -61,10 +60,10 @@ Test the column slots directly:
 
 ```bash
 # Light all 4 slots with default deep orange (255, 15, 0)
-./host/rex-notify/rex-bridge.exe --state 1
+./host/rex-notify/rex-bridge.exe --slots "255,15,0;255,15,0;255,15,0;255,15,0"
 
 # Turn all 4 slots OFF (or press Layer 3 + ESC on the keyboard)
-./host/rex-notify/rex-bridge.exe --state 0
+./host/rex-notify/rex-bridge.exe --slots "0,0,0;0,0,0;0,0,0;0,0,0"
 
 # Set each of the 4 slots independently (row 0..3 as r,g,b)
 ./host/rex-notify/rex-bridge.exe --slots "255,15,0;0,90,0;255,5,5;0,0,0"
@@ -76,24 +75,9 @@ Run the Rex watcher:
 python3 host/rex-notify/rex_notify.py
 ```
 
-### Native Linux
-
-Install the `udev` rule for the Geonix Rev25 Raw HID interface (USB VID `0x36B0`, PID `0x313C`, interface `01` only):
-
-```bash
-sudo cp host/rex-notify/99-geonix-hidraw.rules /etc/udev/rules.d/99-geonix-hidraw.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-Run manually:
-
-```bash
-python3 host/rex-notify/rex_notify.py
-```
-
 ### Run automatically (`systemd` user service)
 
-Works on both WSL2 (with `systemd` enabled) and native Linux. Update `ExecStart` in `host/rex-notify/rex-notify.service` if the checkout is not at `~/keyboard/qmk_keymap`, then enable it:
+Works on WSL2 with `systemd` enabled. Update `ExecStart` in `host/rex-notify/rex-notify.service` if the checkout is not at `~/keyboard/qmk_keymap`, then enable it:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -129,10 +113,7 @@ Defaults in `rex_notify.c` and `rgb_matrix_user.inc`:
 
 ```c
 // rex_notify.c
-#define REX_NOTIFY_HID_CMD_SET        0x07              // Set 4-slot RGB command
-#define REX_NOTIFY_HID_CMD_GET        0x08              // Query active slot mask command
-#define REX_NOTIFY_HID_CHANNEL        0x00              // Raw HID channel ID
-#define REX_NOTIFY_HID_SLOTS_VALUE_ID 0x02              // 4-slot RGB value ID
+#define REX_NOTIFY_HID_CMD_SLOTS      0x02              // Set 4-slot RGB command
 #define REX_NOTIFY_LED_COL            11                // Matrix column (rightmost column)
 #define REX_NOTIFY_SLOTS              4                 // Rows 0..3
 #define REX_NOTIFY_JUMP_LAYER         3                 // Layer held for jump/dismiss
@@ -154,5 +135,3 @@ Defaults in `rex_notify.c` and `rgb_matrix_user.inc`:
 #define GLOW_COLOR_B     255 // Key-press blue channel
 #define MAX_BRIGHTNESS   255 // Peak key-press brightness
 ```
-
-See [host/rex-notify/README.md](host/rex-notify/README.md) for the Raw HID packet layout and watcher details.

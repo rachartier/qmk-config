@@ -1,8 +1,0 @@
-# Grant the active desktop session non-root access only to the Geonix Rev25
-# Raw HID interface (USB VID 0x36B0 / PID 0x313C, interface 01) so the
-# keyboard input hidraw node stays root-only. Copy to /etc/udev/rules.d/
-# and reload:
-#   sudo udevadm control --reload-rules && sudo udevadm trigger
-
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="313c", IMPORT{builtin}="usb_id"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="313c", ENV{ID_USB_INTERFACE_NUM}=="01", MODE="0660", TAG+="uaccess"

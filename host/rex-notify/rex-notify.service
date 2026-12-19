@@ -1,5 +1,5 @@
 [Unit]
-Description=Pulse Geonix Rev25 ESC key when a Rex pane needs attention
+Description=Drive Geonix Rev25 4-slot column notifications for Rex
 After=default.target
 
 [Service]

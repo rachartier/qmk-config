@@ -5,31 +5,19 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import queue
 import signal
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-VIA_COMMAND_CUSTOM_SET_VALUE = 0x07
-VIA_CUSTOM_CHANNEL = 0x00
-REX_NOTIFY_SLOTS_VALUE_ID = 0x02
 REX_NOTIFY_SLOT_COUNT = 4
-VIA_PACKET_SIZE = 32
-HIDRAW_REPORT_ID = 0x00
-RAW_HID_USAGE_PAGE = 0xFF60
-GEONIX_VENDOR_ID = 0x36B0
-GEONIX_PRODUCT_ID = 0x313C
-
-SYSFS_HIDRAW_ROOT = Path("/sys/class/hidraw")
-DEV_ROOT = Path("/dev")
-PROC_VERSION_PATH = Path("/proc/version")
 WINDOWS_BRIDGE_EXE = Path(__file__).resolve().with_name("rex-bridge.exe")
 INSPECT_ALL_SESSIONS = "*"
 
@@ -42,25 +30,23 @@ COLOR_FINISHED: RgbColor = (0, 90, 0)
 COLOR_BLOCKED: RgbColor = (255, 15, 0)
 COLOR_FAILED: RgbColor = (255, 5, 5)
 
-STATUS_PRIORITY: dict[str, int] = {
-    "finished": 1,
-    "done": 1,
-    "blocked": 2,
-    "notification": 2,
-    "failed": 3,
-    "error": 3,
+
+@dataclass(frozen=True)
+class _StatusSpec:
+    priority: int
+    color: RgbColor
+
+
+STATUS_SPECS: dict[str, _StatusSpec] = {
+    "finished": _StatusSpec(1, COLOR_FINISHED),
+    "done": _StatusSpec(1, COLOR_FINISHED),
+    "blocked": _StatusSpec(2, COLOR_BLOCKED),
+    "notification": _StatusSpec(2, COLOR_BLOCKED),
+    "failed": _StatusSpec(3, COLOR_FAILED),
+    "error": _StatusSpec(3, COLOR_FAILED),
 }
 
-STATUS_COLORS: dict[str, RgbColor] = {
-    "finished": COLOR_FINISHED,
-    "done": COLOR_FINISHED,
-    "blocked": COLOR_BLOCKED,
-    "notification": COLOR_BLOCKED,
-    "failed": COLOR_FAILED,
-    "error": COLOR_FAILED,
-}
-
-WAITING_STATUSES = frozenset({"blocked", "finished", "failed", "done", "error"})
+WAITING_STATUSES = frozenset(STATUS_SPECS) - {"notification"}
 CLEARING_STATUSES = frozenset({"working", "idle", "clear", "cleared"})
 BLOCK_CLOSE_EVENTS = frozenset(
     {
@@ -89,149 +75,10 @@ def _validate_color(color: RgbColor) -> RgbColor:
     return red, green, blue
 
 
-def build_via_slots_packet(slots: SlotColors) -> bytes:
-    """Builds a 32-byte VIA custom-value payload carrying all 4 column slot RGB colors."""
-    payload = bytearray(VIA_PACKET_SIZE)
-    payload[0] = VIA_COMMAND_CUSTOM_SET_VALUE
-    payload[1] = VIA_CUSTOM_CHANNEL
-    payload[2] = REX_NOTIFY_SLOTS_VALUE_ID
-    for index, color in enumerate(slots):
-        red, green, blue = _validate_color(color)
-        offset = 3 + index * 3
-        payload[offset] = red
-        payload[offset + 1] = green
-        payload[offset + 2] = blue
-    return bytes(payload)
-
-
 def format_slots_arg(slots: SlotColors) -> str:
     """Formats 4 RGB slot tuples as semicolon-separated r,g,b triplets."""
     parts = [f"{r},{g},{b}" for r, g, b in (_validate_color(c) for c in slots)]
     return ";".join(parts)
-
-
-def has_usage_page(descriptor: bytes, target_page: int = RAW_HID_USAGE_PAGE) -> bool:
-    """Returns whether a USB HID report descriptor declares target_page."""
-    index = 0
-    length = len(descriptor)
-    while index < length:
-        header = descriptor[index]
-        index += 1
-
-        if header == 0xFE:
-            if index + 2 > length:
-                break
-            data_size = descriptor[index]
-            index += 2 + data_size
-            continue
-
-        size_code = header & 0x03
-        data_size = 4 if size_code == 3 else size_code
-        if index + data_size > length:
-            break
-
-        item_data = descriptor[index : index + data_size]
-        index += data_size
-
-        # Global Usage Page item has bType=1 (0x04) and bTag=0 (0x00).
-        if (header & 0xFC) == 0x04 and data_size > 0:
-            usage_page = int.from_bytes(item_data, "little")
-            if usage_page == target_page:
-                return True
-
-    return False
-
-
-def _matches_hid_vid_pid(uevent_text: str, vendor_id: int, product_id: int) -> bool:
-    """Returns whether sysfs HID uevent text reports matching hex vendor and product IDs."""
-    for raw_line in uevent_text.splitlines():
-        key, sep, value = raw_line.strip().partition("=")
-        if not sep or key != "HID_ID":
-            continue
-        parts = value.split(":")
-        if len(parts) != 3:
-            return False
-        try:
-            vid = int(parts[1], 16)
-            pid = int(parts[2], 16)
-        except ValueError:
-            return False
-        return vid == vendor_id and pid == product_id
-    return False
-
-
-def find_hidraw_device(
-    sysfs_root: Path = SYSFS_HIDRAW_ROOT,
-    dev_root: Path = DEV_ROOT,
-    *,
-    vendor_id: int = GEONIX_VENDOR_ID,
-    product_id: int = GEONIX_PRODUCT_ID,
-) -> Path | None:
-    """Finds the first /dev/hidraw* node matching the Geonix VID/PID and Raw HID usage page."""
-    try:
-        entries = sorted(sysfs_root.iterdir(), key=lambda entry: entry.name)
-    except OSError:
-        return None
-
-    for entry in entries:
-        uevent_path = entry / "device" / "uevent"
-        try:
-            uevent_text = uevent_path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-
-        if not _matches_hid_vid_pid(uevent_text, vendor_id, product_id):
-            continue
-
-        descriptor_path = entry / "device" / "report_descriptor"
-        try:
-            descriptor = descriptor_path.read_bytes()
-        except OSError:
-            continue
-
-        if has_usage_page(descriptor):
-            return dev_root / entry.name
-
-    return None
-
-
-def send_hidraw_slots_packet(
-    slots: SlotColors,
-    *,
-    find_device: Callable[[], Path | None] = find_hidraw_device,
-) -> bool:
-    """Writes the 4-slot VIA notification packet to the Geonix hidraw device."""
-    device_path = find_device()
-    if device_path is None:
-        LOGGER.warning("Geonix Raw HID device (usage page 0x%04X) not found", RAW_HID_USAGE_PAGE)
-        return False
-
-    # Linux hidraw requires a leading Report ID byte (0x00 for unnumbered reports).
-    frame = bytes([HIDRAW_REPORT_ID]) + build_via_slots_packet(slots)
-    try:
-        fd = os.open(device_path, os.O_WRONLY | os.O_NONBLOCK)
-        try:
-            written = os.write(fd, frame)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        LOGGER.warning("Failed to write to %s: %s", device_path, exc)
-        return False
-
-    if written != len(frame):
-        LOGGER.warning("Short write to %s (%d/%d bytes)", device_path, written, len(frame))
-        return False
-
-    return True
-
-
-def is_wsl(proc_version_path: Path = PROC_VERSION_PATH) -> bool:
-    """Returns whether the watcher is running inside Windows Subsystem for Linux."""
-    try:
-        version_text = proc_version_path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return "microsoft" in version_text.lower()
 
 
 def _run_windows_command(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -249,7 +96,9 @@ def send_windows_hid_slots_packet(
     slots: SlotColors,
     *,
     bridge_exe: Path = WINDOWS_BRIDGE_EXE,
-    run_command: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_windows_command,
+    run_command: Callable[
+        [list[str]], subprocess.CompletedProcess[str]
+    ] = _run_windows_command,
 ) -> bool:
     """Sends the 4-slot Raw HID notification packet via the compiled Windows bridge helper."""
     if not bridge_exe.is_file():
@@ -278,19 +127,6 @@ def send_windows_hid_slots_packet(
     return True
 
 
-def send_slots(
-    slots: SlotColors,
-    *,
-    detect_wsl: Callable[[], bool] = is_wsl,
-    send_linux: Callable[[SlotColors], bool] = send_hidraw_slots_packet,
-    send_windows: Callable[[SlotColors], bool] = send_windows_hid_slots_packet,
-) -> bool:
-    """Sends all 4 column slot RGB colors via Windows HID on WSL2 or /dev/hidraw on Linux."""
-    if detect_wsl():
-        return send_windows(slots)
-    return send_linux(slots)
-
-
 def _non_empty_str(value: object) -> str | None:
     if isinstance(value, str) and value:
         return value
@@ -314,19 +150,13 @@ def _extract_payload(event: dict[str, object]) -> dict[str, object]:
     return _as_dict(event.get("payload")) or {}
 
 
-def _extract_block_id(event: dict[str, object], payload: dict[str, object]) -> str | None:
+def _extract_id(
+    event: dict[str, object], payload: dict[str, object], key: str
+) -> str | None:
     for container in (event, payload):
-        block_id = _non_empty_str(container.get("block_id"))
-        if block_id is not None:
-            return block_id
-    return None
-
-
-def _extract_session_id(event: dict[str, object], payload: dict[str, object]) -> str | None:
-    for container in (event, payload):
-        session_id = _non_empty_str(container.get("session_id"))
-        if session_id is not None:
-            return session_id
+        found = _non_empty_str(container.get(key))
+        if found is not None:
+            return found
     return None
 
 
@@ -341,8 +171,8 @@ def _unwrap_event(
     while True:
         event_type = _normalize_event_type(current)
         payload = _extract_payload(current)
-        session_id = _extract_session_id(current, payload) or session_id
-        block_id = _extract_block_id(current, payload) or block_id
+        session_id = _extract_id(current, payload, "session_id") or session_id
+        block_id = _extract_id(current, payload, "block_id") or block_id
 
         if event_type == "session_event":
             inner = _as_dict(payload.get("event"))
@@ -360,7 +190,9 @@ def _unwrap_event(
             if creator is not None:
                 short_creator = creator.removeprefix("com.superlogical.")
                 full_type = (
-                    name if name.startswith(f"{short_creator}.") else f"{short_creator}.{name}"
+                    name
+                    if name.startswith(f"{short_creator}.")
+                    else f"{short_creator}.{name}"
                 )
             else:
                 full_type = name.removeprefix("com.superlogical.")
@@ -391,13 +223,17 @@ def _collect_block_ids(blocks: object, target: set[str]) -> bool:
         if isinstance(block, str) and block:
             target.add(block)
         elif isinstance(block, dict):
-            block_id = _non_empty_str(block.get("block_id")) or _non_empty_str(block.get("id"))
+            block_id = _non_empty_str(block.get("block_id")) or _non_empty_str(
+                block.get("id")
+            )
             if block_id is not None:
                 target.add(block_id)
     return True
 
 
-def _extract_focus_and_blocks(view: dict[str, object]) -> tuple[set[str], set[str] | None]:
+def _extract_focus_and_blocks(
+    view: dict[str, object],
+) -> tuple[set[str], set[str] | None]:
     """Extracts focused block IDs and, when listed, all live block IDs in a view."""
     focused: set[str] = set()
     for key in ("focused_block_id", "active_block_id"):
@@ -442,14 +278,22 @@ def _extract_focus_and_blocks(view: dict[str, object]) -> tuple[set[str], set[st
     return focused, (live_blocks if saw_block_lists else None)
 
 
+@dataclass(frozen=True)
+class _WaitingBlock:
+    status: str
+    session_id: str | None
+    seq: int
+
+
+_DEFAULT_STATUS = _StatusSpec(0, COLOR_BLOCKED)
+
+
 class NotificationTracker:
     """Tracks Rex blocks waiting for user attention across 4 compacted column slots."""
 
     def __init__(self) -> None:
         """Initializes an empty tracker with no waiting blocks."""
-        self._waiting_blocks: dict[str, str] = {}
-        self._block_sessions: dict[str, str] = {}
-        self._block_seq: dict[str, int] = {}
+        self._waiting: dict[str, _WaitingBlock] = {}
         self._seq: int = 0
         self.app_focused: bool = False
         self.active_session_id: str | None = None
@@ -457,58 +301,75 @@ class NotificationTracker:
     @property
     def active(self) -> bool:
         """Whether at least one Rex block is currently waiting."""
-        return bool(self._waiting_blocks)
+        return bool(self._waiting)
 
     @property
     def slot_colors(self) -> SlotColors:
         """Full-column RGB when 1 block waits, or compacted 4-slot RGB for 2+ blocks."""
-        if len(self._waiting_blocks) == 1:
-            color = STATUS_COLORS.get(next(iter(self._waiting_blocks.values())), COLOR_BLOCKED)
+        if len(self._waiting) == 1:
+            color = STATUS_SPECS.get(
+                next(iter(self._waiting.values())).status, _DEFAULT_STATUS
+            ).color
             return (color, color, color, color)
         colors: list[RgbColor] = [
-            STATUS_COLORS.get(status, COLOR_BLOCKED)
-            for status in list(self._waiting_blocks.values())[:REX_NOTIFY_SLOT_COUNT]
+            STATUS_SPECS.get(entry.status, _DEFAULT_STATUS).color
+            for entry in list(self._waiting.values())[:REX_NOTIFY_SLOT_COUNT]
         ]
         while len(colors) < REX_NOTIFY_SLOT_COUNT:
             colors.append(SLOT_OFF)
         return (colors[0], colors[1], colors[2], colors[3])
 
     @property
-    def waiting_blocks(self) -> frozenset[str]:
-        """Current set of block IDs waiting for attention."""
-        return frozenset(self._waiting_blocks)
-
-    @property
     def waiting_sessions(self) -> frozenset[str]:
         """Session IDs currently holding at least one waiting block."""
-        return frozenset(self._block_sessions.values())
+        return frozenset(
+            entry.session_id
+            for entry in self._waiting.values()
+            if entry.session_id is not None
+        )
 
     def mark_waiting(self, block_id: str, session_id: str | None, status: str) -> None:
         """Records or upgrades a waiting block while preserving its arrival slot order."""
-        current = self._waiting_blocks.get(block_id)
-        if current is None or STATUS_PRIORITY.get(status, 0) >= STATUS_PRIORITY.get(current, 0):
-            self._waiting_blocks[block_id] = status
+        existing = self._waiting.get(block_id)
+        new_priority = STATUS_SPECS.get(status, _DEFAULT_STATUS).priority
+        existing_priority = (
+            STATUS_SPECS.get(existing.status, _DEFAULT_STATUS).priority
+            if existing is not None
+            else -1
+        )
+        if existing is None or new_priority >= existing_priority:
             self._seq += 1
-            self._block_seq[block_id] = self._seq
-        if session_id is not None:
-            self._block_sessions[block_id] = session_id
+            new_status = status
+            new_seq = self._seq
+        else:
+            new_status = existing.status
+            new_seq = existing.seq
+
+        new_session_id = (
+            session_id
+            if session_id is not None
+            else (existing.session_id if existing is not None else None)
+        )
+        self._waiting[block_id] = _WaitingBlock(
+            status=new_status,
+            session_id=new_session_id,
+            seq=new_seq,
+        )
 
     def clear_block(self, block_id: str) -> None:
         """Clears a waiting block and compacts remaining slots."""
-        self._waiting_blocks.pop(block_id, None)
-        self._block_sessions.pop(block_id, None)
-        self._block_seq.pop(block_id, None)
+        self._waiting.pop(block_id, None)
 
     def clear_all(self) -> None:
         """Clears every waiting block."""
-        self._waiting_blocks.clear()
-        self._block_sessions.clear()
-        self._block_seq.clear()
+        self._waiting.clear()
 
     def clear_session(self, session_id: str) -> None:
         """Clears every waiting block belonging to session_id."""
         for block_id in [
-            bid for bid, sid in self._block_sessions.items() if sid == session_id
+            bid
+            for bid, entry in self._waiting.items()
+            if entry.session_id == session_id
         ]:
             self.clear_block(block_id)
 
@@ -516,26 +377,31 @@ class NotificationTracker:
         """Returns (block_id, session_id) for slot index (0..3), or None."""
         if not 0 <= slot < REX_NOTIFY_SLOT_COUNT:
             return None
-        block_ids = list(self._waiting_blocks)
+        block_ids = list(self._waiting)
         if len(block_ids) == 1:
             block_id = block_ids[0]
-            return block_id, self._block_sessions.get(block_id)
+            return block_id, self._waiting[block_id].session_id
         if slot >= len(block_ids):
             return None
         block_id = block_ids[slot]
-        return block_id, self._block_sessions.get(block_id)
+        return block_id, self._waiting[block_id].session_id
 
     def next_waiting_target(self) -> tuple[str, str | None] | None:
         """Returns (block_id, session_id) for the highest-priority, most recent waiting block."""
-        if not self._waiting_blocks:
+        if not self._waiting:
             return None
-        block_id, _ = max(
-            self._waiting_blocks.items(),
-            key=lambda item: (STATUS_PRIORITY.get(item[1], 0), self._block_seq.get(item[0], 0)),
+        block_id, entry = max(
+            self._waiting.items(),
+            key=lambda item: (
+                STATUS_SPECS.get(item[1].status, _DEFAULT_STATUS).priority,
+                item[1].seq,
+            ),
         )
-        return block_id, self._block_sessions.get(block_id)
+        return block_id, entry.session_id
 
-    def apply_session_view(self, session_id: str | None, view: dict[str, object]) -> None:
+    def apply_session_view(
+        self, session_id: str | None, view: dict[str, object]
+    ) -> None:
         """Clears focused or closed blocks reported in a session view snapshot."""
         focused, live_blocks = _extract_focus_and_blocks(view)
         for block_id in focused:
@@ -544,9 +410,8 @@ class NotificationTracker:
         if live_blocks is not None and session_id is not None:
             stale = [
                 block_id
-                for block_id in self._waiting_blocks
-                if self._block_sessions.get(block_id) == session_id
-                and block_id not in live_blocks
+                for block_id, entry in self._waiting.items()
+                if entry.session_id == session_id and block_id not in live_blocks
             ]
             for block_id in stale:
                 self.clear_block(block_id)
@@ -572,9 +437,10 @@ class NotificationTracker:
                 is_block_present is not None and is_block_present(block_id, session_id)
             ):
                 self.mark_waiting(block_id, session_id, "notification")
-        elif event_type in ("terminal.program_status_removed", "program_status_removed") or (
-            event_type in BLOCK_CLOSE_EVENTS
-        ):
+        elif event_type in (
+            "terminal.program_status_removed",
+            "program_status_removed",
+        ) or (event_type in BLOCK_CLOSE_EVENTS):
             if block_id is not None:
                 self.clear_block(block_id)
         elif event_type in SESSION_CLOSE_EVENTS:
@@ -582,9 +448,8 @@ class NotificationTracker:
                 self.clear_session(session_id)
         elif event_type == "session_view_changed":
             return self._handle_session_view_changed(session_id, payload)
-        elif event_type in ("host_app_focus", "host_app_focused"):
-            focused = payload.get("focused", True) if event_type == "host_app_focus" else True
-            self.app_focused = bool(focused)
+        elif event_type == "host_app_focus":
+            self.app_focused = bool(payload.get("focused", True))
             return INSPECT_ALL_SESSIONS if (self.app_focused and self.active) else None
         elif event_type == "clear_all":
             self.clear_all()
@@ -607,7 +472,8 @@ class NotificationTracker:
                 return
             self.mark_waiting(block_id, session_id, status)
         elif status in CLEARING_STATUSES or (
-            status is None and (reason in CLEARING_STATUSES or payload.get("record") is None)
+            status is None
+            and (reason in CLEARING_STATUSES or payload.get("record") is None)
         ):
             self.clear_block(block_id)
 
@@ -626,10 +492,10 @@ class NotificationTracker:
         return session_id if (self.active and session_id is not None) else None
 
 
-def _run_rex_json(args: list[str]) -> dict[str, object] | None:
+def _run_rex(args: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         result = subprocess.run(
-            ["rex", *args, "--json"],
+            ["rex", *args],
             capture_output=True,
             text=True,
             check=False,
@@ -641,6 +507,14 @@ def _run_rex_json(args: list[str]) -> dict[str, object] | None:
 
     if result.returncode != 0:
         LOGGER.warning("rex %s exited with %d", " ".join(args), result.returncode)
+        return None
+
+    return result
+
+
+def _run_rex_json(args: list[str]) -> dict[str, object] | None:
+    result = _run_rex([*args, "--json"])
+    if result is None:
         return None
 
     try:
@@ -655,23 +529,6 @@ def _run_rex_json(args: list[str]) -> dict[str, object] | None:
 def inspect_rex_session(session_id: str) -> dict[str, object] | None:
     """Queries Rex for a session's current windows and focused block."""
     return _run_rex_json(["session", "inspect", session_id])
-
-
-def list_rex_sessions() -> list[str]:
-    """Returns active Rex session IDs from `rex session list --json`."""
-    parsed = _run_rex_json(["session", "list"])
-    sessions = parsed.get("sessions") if parsed is not None else None
-    if not isinstance(sessions, list):
-        return []
-
-    session_ids: list[str] = []
-    for entry in sessions:
-        entry_dict = _as_dict(entry)
-        if entry_dict is not None:
-            session_id = _non_empty_str(entry_dict.get("session_id"))
-            if session_id is not None:
-                session_ids.append(session_id)
-    return session_ids
 
 
 def _inspect_rex_block(block_id: str) -> tuple[str | None, str | None, str | None]:
@@ -692,8 +549,7 @@ def focus_rex_block(block_id: str, session_id: str | None = None) -> bool:
     resolved_session = inspected_session or session_id
 
     if owner_client is not None and resolved_session is not None:
-        select_cmd = [
-            "rex",
+        select_args = [
             "-C",
             owner_client,
             "do",
@@ -701,39 +557,17 @@ def focus_rex_block(block_id: str, session_id: str | None = None) -> bool:
             f"session_id={resolved_session}",
         ]
         if window_id is not None:
-            select_cmd.append(f"window_id={window_id}")
-        try:
-            subprocess.run(
-                select_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            LOGGER.warning("Failed to select Rex session %s: %s", resolved_session, exc)
+            select_args.append(f"window_id={window_id}")
+        _run_rex(select_args)
 
-    cmd = ["rex", "focus"]
+    focus_args = ["focus"]
     if resolved_session is not None:
-        cmd.extend(["-s", resolved_session])
+        focus_args.extend(["-s", resolved_session])
     if window_id is not None:
-        cmd.extend(["-w", window_id])
-    cmd.append(block_id)
+        focus_args.extend(["-w", window_id])
+    focus_args.append(block_id)
 
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        LOGGER.warning("Failed to focus Rex block %s: %s", block_id, exc)
-        return False
-
-    if result.returncode != 0:
-        LOGGER.warning("rex focus %s exited with %d", block_id, result.returncode)
+    if _run_rex(focus_args) is None:
         return False
 
     LOGGER.info(
@@ -745,24 +579,17 @@ def focus_rex_block(block_id: str, session_id: str | None = None) -> bool:
     return True
 
 
-def _start_windows_bridge(
-    *,
-    detect_wsl: Callable[[], bool] = is_wsl,
-    bridge_exe: Path = WINDOWS_BRIDGE_EXE,
-) -> subprocess.Popen[str] | None:
-    if not detect_wsl():
-        return None
-
-    if not bridge_exe.is_file():
+def _start_windows_bridge() -> subprocess.Popen[str] | None:
+    if not WINDOWS_BRIDGE_EXE.is_file():
         LOGGER.warning(
             "%s not found; run host/rex-notify/build_bridge.sh for Windows focus/hotkeys",
-            bridge_exe,
+            WINDOWS_BRIDGE_EXE,
         )
         return None
 
     try:
         return subprocess.Popen(
-            [str(bridge_exe)],
+            [str(WINDOWS_BRIDGE_EXE)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -778,13 +605,19 @@ def _make_bridge_slot_sender(
     fallback: Callable[[SlotColors], bool],
 ) -> Callable[[SlotColors], bool]:
     def _send(slots: SlotColors) -> bool:
-        if bridge_proc is not None and bridge_proc.poll() is None and bridge_proc.stdin is not None:
+        if (
+            bridge_proc is not None
+            and bridge_proc.poll() is None
+            and bridge_proc.stdin is not None
+        ):
             try:
                 bridge_proc.stdin.write(f"slots {format_slots_arg(slots)}\n")
                 bridge_proc.stdin.flush()
                 return True
             except OSError as exc:
-                LOGGER.warning("Windows bridge stdin write failed, falling back: %s", exc)
+                LOGGER.warning(
+                    "Windows bridge stdin write failed, falling back: %s", exc
+                )
         return fallback(slots)
 
     return _send
@@ -809,7 +642,9 @@ def _merge_event_streams(
             if send_eof:
                 merged.put(None)
 
-    threading.Thread(target=_pump, args=(primary,), kwargs={"send_eof": True}, daemon=True).start()
+    threading.Thread(
+        target=_pump, args=(primary,), kwargs={"send_eof": True}, daemon=True
+    ).start()
     threading.Thread(
         target=_pump, args=(secondary,), kwargs={"send_eof": False}, daemon=True
     ).start()
@@ -840,9 +675,14 @@ def _is_user_present_in_block(
 ) -> bool:
     if not tracker.app_focused or session_id is None:
         return False
-    if tracker.active_session_id is not None and session_id != tracker.active_session_id:
+    if (
+        tracker.active_session_id is not None
+        and session_id != tracker.active_session_id
+    ):
         return False
-    if tracker.active_session_id is None and bool(tracker.waiting_sessions - {session_id}):
+    if tracker.active_session_id is None and bool(
+        tracker.waiting_sessions - {session_id}
+    ):
         return False
     view = inspect_session(session_id)
     if view is None:
@@ -883,13 +723,12 @@ def _inspect_and_apply(
     session_to_inspect: str,
     tracker: NotificationTracker,
     inspect_session: Callable[[str], dict[str, object] | None],
-    list_sessions: Callable[[], list[str]],
 ) -> None:
     if session_to_inspect == INSPECT_ALL_SESSIONS:
         if tracker.active_session_id is not None:
             session_ids = [tracker.active_session_id]
         else:
-            candidates = sorted(tracker.waiting_sessions) or list_sessions()
+            candidates = sorted(tracker.waiting_sessions)
             session_ids = candidates if len(candidates) == 1 else []
     else:
         session_ids = [session_to_inspect]
@@ -902,9 +741,8 @@ def _inspect_and_apply(
 def process_event_stream(
     lines: Iterable[str],
     *,
-    send_slot_colors: Callable[[SlotColors], bool] = send_slots,
+    send_slot_colors: Callable[[SlotColors], bool] = send_windows_hid_slots_packet,
     inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
-    list_sessions: Callable[[], list[str]] = list_rex_sessions,
     focus_block: Callable[[str, str | None], bool] = focus_rex_block,
 ) -> int:
     """Consumes newline-delimited Rex JSON events until EOF and clears on disconnect."""
@@ -933,13 +771,17 @@ def process_event_stream(
             LOGGER.warning("Ignoring non-object JSON event")
             continue
 
-        if _handle_jump_event(_normalize_event_type(event), event, tracker, focus_block):
+        if _handle_jump_event(
+            _normalize_event_type(event), event, tracker, focus_block
+        ):
             _sync_leds()
             continue
 
-        session_to_inspect = tracker.handle_event(event, is_block_present=_check_present)
+        session_to_inspect = tracker.handle_event(
+            event, is_block_present=_check_present
+        )
         if session_to_inspect is not None:
-            _inspect_and_apply(session_to_inspect, tracker, inspect_session, list_sessions)
+            _inspect_and_apply(session_to_inspect, tracker, inspect_session)
         _sync_leds()
 
     if last_sent != EMPTY_SLOTS:
@@ -948,11 +790,7 @@ def process_event_stream(
     return 1
 
 
-def run_rex_events(
-    *,
-    send_slot_colors: Callable[[SlotColors], bool] = send_slots,
-    inspect_session: Callable[[str], dict[str, object] | None] = inspect_rex_session,
-) -> int:
+def run_rex_events() -> int:
     """Streams `rex events --all --json` and updates the Geonix 4-slot column indicator."""
     stop_requested = False
     stop_signal: int | None = None
@@ -987,15 +825,11 @@ def run_rex_events(
             bridge_proc.stdout if bridge_proc is not None else None,
         )
         sender = (
-            _make_bridge_slot_sender(bridge_proc, send_slot_colors)
-            if send_slot_colors is send_slots
-            else send_slot_colors
+            _make_bridge_slot_sender(bridge_proc, send_windows_hid_slots_packet)
+            if bridge_proc is not None
+            else send_windows_hid_slots_packet
         )
-        exit_code = process_event_stream(
-            stream,
-            send_slot_colors=sender,
-            inspect_session=inspect_session,
-        )
+        exit_code = process_event_stream(stream, send_slot_colors=sender)
         if stop_signal is not None:
             LOGGER.info("Received signal %d, shutting down", stop_signal)
     finally:

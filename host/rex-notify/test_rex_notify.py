@@ -6,146 +6,41 @@ import io
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from rex_notify import (
     COLOR_BLOCKED,
     COLOR_FAILED,
     COLOR_FINISHED,
     EMPTY_SLOTS,
-    HIDRAW_REPORT_ID,
-    RAW_HID_USAGE_PAGE,
-    REX_NOTIFY_SLOTS_VALUE_ID,
     SLOT_OFF,
-    VIA_COMMAND_CUSTOM_SET_VALUE,
-    VIA_CUSTOM_CHANNEL,
-    VIA_PACKET_SIZE,
-    WINDOWS_BRIDGE_EXE,
     NotificationTracker,
     SlotColors,
     _make_bridge_slot_sender,
     _merge_event_streams,
-    build_via_slots_packet,
-    find_hidraw_device,
     format_slots_arg,
-    has_usage_page,
-    is_wsl,
     process_event_stream,
-    send_hidraw_slots_packet,
-    send_slots,
     send_windows_hid_slots_packet,
 )
 
-QMK_RAW_HID_DESCRIPTOR = bytes([0x06, 0x60, 0xFF, 0x09, 0x61, 0xA1, 0x01, 0xC0])
-KEYBOARD_DESCRIPTOR = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0])
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
-class ViaPacketTests(unittest.TestCase):
-    def test_build_via_slots_packet_and_format(self) -> None:
+class SlotFormatTests(unittest.TestCase):
+    def test_format_slots_arg(self) -> None:
         slots: SlotColors = (COLOR_BLOCKED, COLOR_FINISHED, COLOR_FAILED, SLOT_OFF)
-        pkt = build_via_slots_packet(slots)
-        self.assertEqual(len(pkt), VIA_PACKET_SIZE)
-        self.assertEqual(
-            list(pkt[:15]),
-            [
-                VIA_COMMAND_CUSTOM_SET_VALUE,
-                VIA_CUSTOM_CHANNEL,
-                REX_NOTIFY_SLOTS_VALUE_ID,
-                *COLOR_BLOCKED,
-                *COLOR_FINISHED,
-                *COLOR_FAILED,
-                *SLOT_OFF,
-            ],
-        )
-        self.assertTrue(all(byte == 0 for byte in pkt[15:]))
         self.assertEqual(format_slots_arg(slots), "255,15,0;0,90,0;255,5,5;0,0,0")
 
     def test_rejects_out_of_range_rgb_channel(self) -> None:
         with self.assertRaises(ValueError):
-            build_via_slots_packet(((256, 0, 0), SLOT_OFF, SLOT_OFF, SLOT_OFF))
+            format_slots_arg(((256, 0, 0), SLOT_OFF, SLOT_OFF, SLOT_OFF))
 
 
-class HidDescriptorAndTransportTests(unittest.TestCase):
-    def test_has_usage_page_matches_qmk_raw_hid(self) -> None:
-        self.assertTrue(has_usage_page(QMK_RAW_HID_DESCRIPTOR, RAW_HID_USAGE_PAGE))
-        self.assertFalse(has_usage_page(KEYBOARD_DESCRIPTOR, RAW_HID_USAGE_PAGE))
-        self.assertFalse(has_usage_page(b""))
-
-    def test_find_and_write_hidraw_slots_packet(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            sysfs = root / "sysfs"
-            dev = root / "dev"
-            dev.mkdir()
-
-            (sysfs / "hidraw0" / "device").mkdir(parents=True)
-            (sysfs / "hidraw0" / "device" / "uevent").write_text(
-                "HID_ID=0003:000036B0:0000313C\n", encoding="utf-8"
-            )
-            (sysfs / "hidraw0" / "device" / "report_descriptor").write_bytes(KEYBOARD_DESCRIPTOR)
-
-            (sysfs / "hidraw1" / "device").mkdir(parents=True)
-            (sysfs / "hidraw1" / "device" / "uevent").write_text(
-                "HID_ID=0003:00001234:00005678\n", encoding="utf-8"
-            )
-            (sysfs / "hidraw1" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
-
-            (sysfs / "hidraw2" / "device").mkdir(parents=True)
-            (sysfs / "hidraw2" / "device" / "uevent").write_text(
-                "HID_ID=malformed\n", encoding="utf-8"
-            )
-            (sysfs / "hidraw2" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
-
-            (sysfs / "hidraw3" / "device").mkdir(parents=True)
-            (sysfs / "hidraw3" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
-
-            (sysfs / "hidraw4" / "device").mkdir(parents=True)
-            (sysfs / "hidraw4" / "device" / "uevent").write_text(
-                "HID_ID=0003:000036B0:0000313C\n", encoding="utf-8"
-            )
-            (sysfs / "hidraw4" / "device" / "report_descriptor").write_bytes(QMK_RAW_HID_DESCRIPTOR)
-
-            found = find_hidraw_device(sysfs_root=sysfs, dev_root=dev)
-            self.assertEqual(found, dev / "hidraw4")
-
-            fake_dev = dev / "hidraw4"
-            fake_dev.write_bytes(b"")
-            slots: SlotColors = (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
-            self.assertTrue(send_hidraw_slots_packet(slots, find_device=lambda: fake_dev))
-            self.assertEqual(
-                fake_dev.read_bytes(),
-                bytes([HIDRAW_REPORT_ID]) + build_via_slots_packet(slots),
-            )
-
-            with self.assertLogs("rex_notify", level="WARNING"):
-                self.assertFalse(send_hidraw_slots_packet(slots, find_device=lambda: None))
-
-    def test_is_wsl_and_send_slots_dispatch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            proc_v = Path(tmp) / "version"
-            proc_v.write_text("Linux version 6.6.0-microsoft-standard-WSL2", encoding="utf-8")
-            self.assertTrue(is_wsl(proc_v))
-            proc_v.write_text("Linux version 6.8.0-generic", encoding="utf-8")
-            self.assertFalse(is_wsl(proc_v))
-
-        calls: list[str] = []
-        slots: SlotColors = (COLOR_FINISHED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
-        send_slots(
-            slots,
-            detect_wsl=lambda: True,
-            send_linux=lambda _s: calls.append("linux") or True,
-            send_windows=lambda _s: calls.append("windows") or True,
-        )
-        send_slots(
-            slots,
-            detect_wsl=lambda: False,
-            send_linux=lambda _s: calls.append("linux") or True,
-            send_windows=lambda _s: calls.append("windows") or True,
-        )
-        self.assertEqual(calls, ["windows", "linux"])
-
+class TransportTests(unittest.TestCase):
     def test_send_windows_hid_slots_packet_helper(self) -> None:
         commands: list[list[str]] = []
         slots: SlotColors = (COLOR_BLOCKED, COLOR_FINISHED, COLOR_FAILED, SLOT_OFF)
@@ -177,44 +72,6 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
                         bridge_exe=Path(tmp) / "missing.exe",
                     )
                 )
-
-    def test_windows_scripts_contain_expected_bindings(self) -> None:
-        notify_dir = WINDOWS_BRIDGE_EXE.parent
-        self.assertFalse((notify_dir / "watch_focus_win.ps1").exists())
-        self.assertFalse((notify_dir / "send_hid_win.ps1").exists())
-        self.assertFalse((notify_dir / "rex_bridge.cs").exists())
-        self.assertFalse((notify_dir / "geonix_hid.cs").exists())
-
-        bridge_c = (notify_dir / "rex_bridge.c").read_text(encoding="utf-8")
-        for expected in (
-            "WriteFile",
-            "HidP_GetCaps",
-            "0x07",
-            "0x36B0",
-            "0x313C",
-            "0xFF60",
-            "0x02",
-            "--slots",
-            "--state",
-            "SetWinEventHook",
-            "GetForegroundWindow",
-            "host_app_focus",
-            "RegisterHotKey",
-            "PostThreadMessageW",
-            "WM_QUIT",
-            "VK_F19",
-            "VK_F20",
-            "VK_F24",
-            "clear_all",
-            "jump_to_slot",
-            "jump_to_waiting",
-            "SetForegroundWindow",
-        ):
-            self.assertIn(expected, bridge_c)
-
-        build_sh = (notify_dir / "build_bridge.sh").read_text(encoding="utf-8")
-        for expected in ("x86_64-w64-mingw32-gcc", "rex_bridge.c", "rex-bridge.exe"):
-            self.assertIn(expected, build_sh)
 
     def test_bridge_slot_sender_writes_and_falls_back_on_error(self) -> None:
         slots: SlotColors = (COLOR_BLOCKED, SLOT_OFF, SLOT_OFF, SLOT_OFF)
@@ -257,12 +114,32 @@ class HidDescriptorAndTransportTests(unittest.TestCase):
         self.assertEqual(len(fallback_calls), 2)
 
     def test_merge_event_streams_yields_lines_and_stops_on_primary_eof(self) -> None:
-        primary = ["p1\n", "p2\n"]
-        secondary = ["s1\n"]
-        merged = list(_merge_event_streams(primary, secondary))
-        self.assertIn("p1\n", merged)
-        self.assertIn("p2\n", merged)
-        self.assertEqual(list(_merge_event_streams(primary, None)), primary)
+        got_secondary = threading.Event()
+        release_secondary = threading.Event()
+
+        def primary() -> Iterator[str]:
+            self.assertTrue(got_secondary.wait(timeout=2.0))
+            yield "p1\n"
+            yield "p2\n"
+
+        def secondary() -> Iterator[str]:
+            yield "s1\n"
+            release_secondary.wait(timeout=2.0)
+            yield "after-eof\n"
+
+        merged: list[str] = []
+        try:
+            for item in _merge_event_streams(primary(), secondary()):
+                merged.append(item)
+                if item == "s1\n":
+                    got_secondary.set()
+        finally:
+            release_secondary.set()
+
+        self.assertEqual(merged, ["s1\n", "p1\n", "p2\n"])
+        self.assertEqual(
+            list(_merge_event_streams(["p1\n", "p2\n"], None)), ["p1\n", "p2\n"]
+        )
 
 
 class NotificationTrackerTests(unittest.TestCase):
@@ -295,7 +172,11 @@ class NotificationTrackerTests(unittest.TestCase):
     def test_lower_priority_status_does_not_downgrade_same_block(self) -> None:
         tracker = NotificationTracker()
         tracker.handle_event(
-            {"type": "terminal.desktop_notification", "block_id": "b1", "session_id": "s1"}
+            {
+                "type": "terminal.desktop_notification",
+                "block_id": "b1",
+                "session_id": "s1",
+            }
         )
         self.assertEqual(tracker.slot_colors[0], COLOR_BLOCKED)
 
@@ -498,7 +379,9 @@ class EventStreamTests(unittest.TestCase):
             ],
         )
 
-    def test_host_app_focus_clears_only_active_session_not_background_sessions(self) -> None:
+    def test_host_app_focus_clears_only_active_session_not_background_sessions(
+        self,
+    ) -> None:
         sent: list[SlotColors] = []
         views: dict[str, dict[str, object]] = {
             "s1": {"focused_block_id": "b1"},
@@ -506,7 +389,9 @@ class EventStreamTests(unittest.TestCase):
         }
         events = [
             # User was last active in s1.
-            json.dumps({"type": "session_view_changed", "session_id": "s1", "payload": {}}),
+            json.dumps(
+                {"type": "session_view_changed", "session_id": "s1", "payload": {}}
+            ),
             # Both s1 and s2 have waiting blocks on their respective focused panes.
             json.dumps(
                 {
@@ -612,7 +497,12 @@ class EventStreamTests(unittest.TestCase):
 
         process_event_stream(events, send_slot_colors=fake_send)
 
-        expected_lit: SlotColors = (COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED, COLOR_BLOCKED)
+        expected_lit: SlotColors = (
+            COLOR_BLOCKED,
+            COLOR_BLOCKED,
+            COLOR_BLOCKED,
+            COLOR_BLOCKED,
+        )
         self.assertEqual(attempts, [expected_lit, expected_lit, EMPTY_SLOTS])
 
     def test_disconnect_clears_active_slots_and_ignores_malformed_json(self) -> None:
@@ -629,7 +519,9 @@ class EventStreamTests(unittest.TestCase):
             ),
         ]
         with self.assertLogs("rex_notify", level="WARNING"):
-            process_event_stream(events, send_slot_colors=lambda s: sent.append(s) or True)
+            process_event_stream(
+                events, send_slot_colors=lambda s: sent.append(s) or True
+            )
 
         self.assertEqual(
             sent,

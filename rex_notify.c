@@ -2,10 +2,7 @@
 #include <lib/lib8tion/lib8tion.h>
 #include "raw_hid.h"
 
-#define REX_NOTIFY_HID_CMD_SET        0x07
-#define REX_NOTIFY_HID_CMD_GET        0x08
-#define REX_NOTIFY_HID_CHANNEL        0x00
-#define REX_NOTIFY_HID_SLOTS_VALUE_ID 0x02
+#define REX_NOTIFY_HID_CMD_SLOTS 0x02
 
 #define REX_NOTIFY_LED_COL    11
 #define REX_NOTIFY_SLOTS      4
@@ -17,6 +14,7 @@
 #define REX_NOTIFY_ROW_DELAY_MS  35UL
 #define REX_NOTIFY_SWELL_RISE_MS 140UL
 #define REX_NOTIFY_SWELL_HOLD_MS 90UL
+#define REX_NOTIFY_SWELL_TOTAL_MS (REX_NOTIFY_SWELL_RISE_MS + REX_NOTIFY_SWELL_HOLD_MS)
 #define REX_NOTIFY_SYNC_BLEND_MS 240UL
 #define REX_NOTIFY_BREATH_INHALE 102U
 #define REX_NOTIFY_BREATH_HOLD   136U
@@ -50,15 +48,6 @@ static const uint8_t rex_notify_slot_keycodes[REX_NOTIFY_SLOTS] = {
     KC_F23,
 };
 
-static bool rex_notify_any_active(void) {
-    for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
-        if (rex_notify_slots[i].active) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void rex_notify_deactivate_slot(uint8_t slot_idx) {
     rex_notify_slot_t *slot = &rex_notify_slots[slot_idx];
     if (!slot->active) {
@@ -67,6 +56,24 @@ static void rex_notify_deactivate_slot(uint8_t slot_idx) {
     slot->active     = false;
     slot->fading     = true;
     slot->fade_start = timer_read32();
+}
+
+static bool rex_notify_slot_is_active(uint8_t slot_idx) {
+    rex_notify_slot_t *slot = &rex_notify_slots[slot_idx];
+    if (slot->active && timer_elapsed32(slot->activity_time) >= REX_NOTIFY_TIMEOUT_MS) {
+        rex_notify_deactivate_slot(slot_idx);
+    }
+    return slot->active;
+}
+
+static bool rex_notify_any_active(void) {
+    bool active = false;
+    for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
+        if (rex_notify_slot_is_active(i)) {
+            active = true;
+        }
+    }
+    return active;
 }
 
 static void rex_notify_deactivate_all(void) {
@@ -96,57 +103,23 @@ static void rex_notify_set_slot(uint8_t slot_idx, uint8_t r, uint8_t g, uint8_t 
 }
 
 static bool rex_notify_slot_is_visible(uint8_t slot_idx) {
-    rex_notify_slot_t *slot = &rex_notify_slots[slot_idx];
-    if (slot->active && timer_elapsed32(slot->activity_time) >= REX_NOTIFY_TIMEOUT_MS) {
-        rex_notify_deactivate_slot(slot_idx);
-    }
+    rex_notify_slot_t *slot   = &rex_notify_slots[slot_idx];
+    bool               active = rex_notify_slot_is_active(slot_idx);
     if (slot->fading && timer_elapsed32(slot->fade_start) >= REX_NOTIFY_FADE_OUT_MS) {
         slot->fading = false;
     }
-    return slot->active || slot->fading;
-}
-
-static bool rex_notify_any_visible(void) {
-    bool visible = false;
-    for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
-        if (rex_notify_slot_is_visible(i)) {
-            visible = true;
-        }
-    }
-    return visible;
+    return active || slot->fading;
 }
 
 void raw_hid_receive(uint8_t *data, uint8_t length) {
-    if (length < 4 || data[1] != REX_NOTIFY_HID_CHANNEL || data[2] != REX_NOTIFY_HID_SLOTS_VALUE_ID) {
+    if (length < 1 + REX_NOTIFY_SLOTS * 3 || data[0] != REX_NOTIFY_HID_CMD_SLOTS) {
         return;
     }
 
-    uint8_t *value_data = &(data[3]);
-    switch (data[0]) {
-        case REX_NOTIFY_HID_CMD_SET: {
-            if (length < 3 + REX_NOTIFY_SLOTS * 3) {
-                return;
-            }
-            uint32_t now = timer_read32();
-            for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
-                uint8_t offset = (uint8_t)(i * 3U);
-                rex_notify_set_slot(i, value_data[offset], value_data[offset + 1U], value_data[offset + 2U], now);
-            }
-            break;
-        }
-        case REX_NOTIFY_HID_CMD_GET: {
-            uint8_t mask = 0;
-            for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
-                if (rex_notify_slots[i].active) {
-                    mask |= (uint8_t)(1U << i);
-                }
-            }
-            value_data[0] = mask;
-            raw_hid_send(data, length);
-            break;
-        }
-        default:
-            break;
+    uint32_t now = timer_read32();
+    for (uint8_t i = 0; i < REX_NOTIFY_SLOTS; i++) {
+        uint8_t offset = (uint8_t)(1U + i * 3U);
+        rex_notify_set_slot(i, data[offset], data[offset + 1U], data[offset + 2U], now);
     }
 }
 
@@ -154,7 +127,7 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     if (record->event.pressed && IS_LAYER_ON(REX_NOTIFY_JUMP_LAYER)) {
         if (record->event.key.col == REX_NOTIFY_LED_COL) {
             uint8_t row = record->event.key.row;
-            if (row < REX_NOTIFY_SLOTS && rex_notify_slots[row].active) {
+            if (row < REX_NOTIFY_SLOTS && rex_notify_slot_is_active(row)) {
                 tap_code(rex_notify_slot_keycodes[row]);
                 return false;
             }
@@ -227,9 +200,8 @@ static uint8_t rex_notify_breath_asym(uint8_t phase) {
 static uint8_t rex_notify_sync_wave_level(uint8_t row) {
     uint32_t sync_elapsed = timer_elapsed32(rex_notify_sync_start);
     uint32_t row_offset   = (uint32_t)row * REX_NOTIFY_ROW_DELAY_MS;
-    uint32_t swell_total  = REX_NOTIFY_SWELL_RISE_MS + REX_NOTIFY_SWELL_HOLD_MS;
-    uint32_t after        = sync_elapsed > (swell_total + row_offset)
-                                ? sync_elapsed - (swell_total + row_offset)
+    uint32_t after        = sync_elapsed > (REX_NOTIFY_SWELL_TOTAL_MS + row_offset)
+                                ? sync_elapsed - (REX_NOTIFY_SWELL_TOTAL_MS + row_offset)
                                 : 0;
     uint8_t  phase        = (uint8_t)(REX_NOTIFY_BREATH_HOLD +
                                       (((after % REX_NOTIFY_PERIOD_MS) * 256UL) / REX_NOTIFY_PERIOD_MS));
@@ -238,19 +210,18 @@ static uint8_t rex_notify_sync_wave_level(uint8_t row) {
 }
 
 static void rex_notify_row_color(uint8_t row, uint8_t *r, uint8_t *g, uint8_t *b) {
-    const rex_notify_slot_t *slot        = &rex_notify_slots[row];
-    uint32_t                 elapsed     = timer_elapsed32(slot->start);
-    uint32_t                 swell_total = REX_NOTIFY_SWELL_RISE_MS + REX_NOTIFY_SWELL_HOLD_MS;
+    const rex_notify_slot_t *slot    = &rex_notify_slots[row];
+    uint32_t                 elapsed = timer_elapsed32(slot->start);
     uint8_t                  level;
 
     if (elapsed < REX_NOTIFY_SWELL_RISE_MS) {
         uint8_t u = (uint8_t)((elapsed * 255UL) / REX_NOTIFY_SWELL_RISE_MS);
         level     = rex_notify_ease_out_quad(u);
-    } else if (elapsed < swell_total) {
+    } else if (elapsed < REX_NOTIFY_SWELL_TOTAL_MS) {
         level = 255;
     } else {
         uint8_t  sync_level = rex_notify_sync_wave_level(row);
-        uint32_t blend_t    = elapsed - swell_total;
+        uint32_t blend_t    = elapsed - REX_NOTIFY_SWELL_TOTAL_MS;
         if (blend_t < REX_NOTIFY_SYNC_BLEND_MS) {
             uint8_t u = (uint8_t)((blend_t * 255UL) / REX_NOTIFY_SYNC_BLEND_MS);
             level     = (uint8_t)(255U - scale8((uint8_t)(255U - sync_level), u));
@@ -289,7 +260,7 @@ bool rex_notify_get_led_color(uint8_t led, uint8_t *r, uint8_t *g, uint8_t *b) {
 bool rgb_matrix_indicators_advanced_kb(uint8_t led_min, uint8_t led_max) {
     bool result = rgb_matrix_indicators_advanced_user(led_min, led_max);
     // PRESS_GLOW renders notify LEDs in-order so Led_Flash_Busy resets cleanly at the last LED.
-    if (rgb_matrix_get_mode() == RGB_MATRIX_CUSTOM_PRESS_GLOW || !rex_notify_any_visible()) {
+    if (rgb_matrix_get_mode() == RGB_MATRIX_CUSTOM_PRESS_GLOW) {
         return result;
     }
 
